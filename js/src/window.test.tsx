@@ -410,7 +410,10 @@ describe("SignInWindow", () => {
   it("logs and stores nothing", async () => {
     const { gate, signIn, user } = mount();
     signIn.mockRejectedValueOnce(new Error("refused"));
-    await endSession(gate);
+    const send = vi.fn<typeof fetch>().mockResolvedValueOnce(status(401)).mockResolvedValue(status(200));
+    await act(async () => {
+      void gate.wrap(send)(THINGS);
+    });
     const spies = (["log", "info", "warn", "error", "debug"] as const).map((name) =>
       vi.spyOn(console, name).mockImplementation(() => {}),
     );
