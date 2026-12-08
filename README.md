@@ -1231,6 +1231,10 @@ What happens:
 
 What your app must do:
 
+- Make the gate once, when your code loads, before anything on the page adds a
+  `beforeunload` listener. The browser runs those listeners in the order they
+  were added, and the gate's own lets the page reload for another person
+  without an unsaved-changes prompt.
 - Call `setUser` as soon as you know who is signed in, before the components
   that send requests render. An effect in a parent component is too late: it
   runs after its children's effects.
