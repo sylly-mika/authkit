@@ -243,3 +243,435 @@ describe("createSessionGate", () => {
     expect(gate.ended()).toStrictEqual({ id: ALICE.id, email: NEW_EMAIL });
   });
 });
+
+describe("held writes after sign-in", () => {
+  const ann = { id: "u1", email: "ann@example.com" };
+  const bob = { id: "u2", email: "bob@example.com" };
+  const at = (path: string) => `https://api.example.com/${path}`;
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+  type Call = { request: Request; answer: (status: number, body?: string) => void; fail: (error: unknown) => void };
+
+  function open() {
+    const calls: Call[] = [];
+    const send: typeof fetch = async (input, init) => {
+      const request = new Request(input, init);
+      return new Promise<Response>((resolve, reject) => {
+        calls.push({
+          request,
+          answer: (status, body) => resolve(new Response(body ?? null, { status })),
+          fail: reject,
+        });
+      });
+    };
+    const gate = createSessionGate({ ignore: (url) => url.includes("/auth/") });
+    gate.setUser(ann);
+    const request = gate.wrap(send);
+    const post = (path: string, signal?: AbortSignal) =>
+      request(at(path), { method: "POST", body: path, signal: signal ?? null });
+    const answer = async (index: number, status: number, body?: string) => {
+      calls[index]!.answer(status, body);
+      await settle();
+    };
+    const bodies = () => Promise.all(calls.map((call) => call.request.clone().text()));
+    return { gate, calls, request, post, answer, bodies };
+  }
+
+  function watch(promise: Promise<Response>) {
+    const seen = { done: false };
+    const mark = () => {
+      seen.done = true;
+    };
+    promise.then(mark, mark);
+    return seen;
+  }
+
+  it("sends held writes once, one at a time, in queue order", async () => {
+    const { gate, calls, post, answer, bodies } = open();
+    const a = post("a");
+    const b = post("b");
+    await answer(1, 401);
+    await answer(0, 401);
+    const c = post("c");
+    await settle();
+    expect(calls).toHaveLength(2);
+    gate.setUser({ id: "u1", email: "ann.new@example.com" });
+    expect(gate.resume(ann.id)).toBe(true);
+    expect(gate.ended()).toBeNull();
+    expect(calls).toHaveLength(2);
+    gate.setUser(ann);
+    await settle();
+    expect(calls).toHaveLength(3);
+    await answer(2, 201);
+    expect(calls).toHaveLength(4);
+    await answer(3, 202);
+    expect(calls).toHaveLength(5);
+    await answer(4, 203);
+    expect([(await a).status, (await b).status, (await c).status]).toEqual([202, 201, 203]);
+    expect(await bodies()).toEqual(["a", "b", "b", "a", "c"]);
+  });
+
+  it("gives a failed repeat its error and goes on", async () => {
+    const { gate, calls, post, answer } = open();
+    const a = post("a");
+    const b = post("b");
+    await answer(0, 401);
+    await answer(1, 401);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    const offline = new TypeError("offline");
+    const failed = expect(a).rejects.toBe(offline);
+    calls[2]!.fail(offline);
+    await failed;
+    await settle();
+    expect(calls).toHaveLength(4);
+    await answer(3, 200);
+    expect((await b).status).toBe(200);
+  });
+
+  it("runs one drain at a time and ignores a late refused repeat", async () => {
+    const { gate, calls, request, post, answer } = open();
+    const a = post("a");
+    const b = post("b");
+    await answer(0, 401);
+    await answer(1, 401);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    expect(calls).toHaveLength(3);
+    const read = request(at("list"));
+    await answer(3, 401);
+    expect((await read).status).toBe(401);
+    expect(gate.ended()).toEqual(ann);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    expect(calls).toHaveLength(4);
+    await answer(2, 401);
+    expect((await a).status).toBe(401);
+    expect(gate.ended()).toBeNull();
+    expect(calls).toHaveLength(5);
+    await answer(4, 200);
+    expect((await b).status).toBe(200);
+  });
+
+  const raw = new Uint8Array([0, 1, 255, 13, 10, 128]);
+  const text = '{"name":"é"}';
+
+  it.each([
+    [
+      "a form with a file",
+      raw,
+      (request: typeof fetch) => {
+        const form = new FormData();
+        form.append("file", new File([raw], "part.bin", { type: "application/octet-stream" }));
+        return request(at("files"), { method: "POST", body: form });
+      },
+    ],
+    [
+      "a Request object",
+      new TextEncoder().encode(text),
+      (request: typeof fetch) =>
+        request(
+          new Request(at("things/1"), { method: "PATCH", headers: { "content-type": "application/json" }, body: text }),
+        ),
+    ],
+  ])("repeats the same bytes of %s", async (_name, carries, start) => {
+    const { gate, calls, request, answer } = open();
+    const held = start(request);
+    await answer(0, 401);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    expect(calls).toHaveLength(2);
+    const first = calls[0]!.request;
+    const again = calls[1]!.request;
+    expect(again.method).toBe(first.method);
+    expect(again.url).toBe(first.url);
+    expect(again.headers.get("content-type")).toBe(first.headers.get("content-type"));
+    const sent = new Uint8Array(await first.arrayBuffer());
+    expect(sent.join(",")).toContain(carries.join(","));
+    expect(new Uint8Array(await again.arrayBuffer())).toEqual(sent);
+    await answer(1, 200);
+    expect((await held).status).toBe(200);
+  });
+
+  it.each([
+    ["refused before", false],
+    ["never sent", true],
+  ])("gives a refused repeat to its caller and stops: %s", async (_name, neverSent) => {
+    const { gate, calls, request, post, answer, bodies } = open();
+    if (neverSent) {
+      const read = request(at("list"));
+      await answer(0, 401);
+      await read;
+    }
+    const a = post("a");
+    if (!neverSent) await answer(0, 401);
+    const b = post("b");
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    expect(calls).toHaveLength(2);
+    await answer(1, 401);
+    expect((await a).status).toBe(401);
+    expect(gate.ended()).toEqual(ann);
+    expect(calls).toHaveLength(2);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    expect(calls).toHaveLength(3);
+    await answer(2, 200);
+    expect((await b).status).toBe(200);
+    expect((await bodies())[2]).toBe("b");
+  });
+
+  it("tells listeners when the window opens and closes", async () => {
+    const { gate, post, answer } = open();
+    const seen: (string | null)[] = [];
+    gate.subscribe(() => seen.push(gate.ended()?.id ?? null));
+    const a = post("a");
+    await answer(0, 401);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    await answer(1, 401);
+    await a;
+    gate.setUser(null);
+    expect(seen).toEqual(["u1", null, "u1", null]);
+  });
+
+  it("sends nothing when another person signs in", async () => {
+    const { gate, calls, post, answer } = open();
+    const a = post("a");
+    await answer(0, 401);
+    const b = post("b");
+    const first = watch(a);
+    const second = watch(b);
+    const before = gate.ended();
+    expect(gate.resume(bob.id)).toBe(false);
+    await settle();
+    expect(calls).toHaveLength(1);
+    expect(gate.ended()).toBe(before);
+    expect(first.done).toBe(false);
+    expect(second.done).toBe(false);
+  });
+
+  it("stays spent", async () => {
+    const { gate, calls, request, post, answer } = open();
+    void post("a");
+    await answer(0, 401);
+    gate.resume(bob.id);
+    expect(gate.resume(ann.id)).toBe(false);
+    gate.setUser(null);
+    gate.setUser(bob);
+    gate.setUser(ann);
+    expect(gate.ended()).toEqual(ann);
+    const late = watch(post("late"));
+    await settle();
+    expect(calls).toHaveLength(1);
+    expect(late.done).toBe(false);
+    void request(at("auth/login"), { method: "POST", body: "x" });
+    await settle();
+    expect(calls).toHaveLength(2);
+  });
+
+  it("never resends a write that was on its way when the gate was spent", async () => {
+    const { gate, calls, post, answer } = open();
+    const controller = new AbortController();
+    void post("a");
+    const x = post("x", controller.signal);
+    const seen = watch(x);
+    await answer(0, 401);
+    expect(gate.resume(bob.id)).toBe(false);
+    await answer(1, 401);
+    controller.abort();
+    await settle();
+    expect(calls).toHaveLength(2);
+    expect(seen.done).toBe(false);
+  });
+
+  it.each([null, bob])("answers held callers on a user change to %j", async (next) => {
+    const { gate, calls, post, answer } = open();
+    const a = post("a");
+    await answer(0, 401, "from the server");
+    const b = post("b");
+    const heard: unknown[] = [];
+    gate.subscribe(() => heard.push(gate.ended()));
+    gate.setUser(next);
+    const first = await a;
+    expect(first.status).toBe(401);
+    expect(await first.text()).toBe("from the server");
+    const second = await b;
+    expect(second.status).toBe(401);
+    expect(await second.text()).toBe("");
+    expect(gate.ended()).toBeNull();
+    expect(heard).toEqual([null]);
+    await settle();
+    expect(calls).toHaveLength(1);
+  });
+
+  it("stops a running drain on a user change", async () => {
+    const { gate, calls, post, answer } = open();
+    const a = post("a");
+    const b = post("b");
+    await answer(0, 401);
+    await answer(1, 401);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    expect(calls).toHaveLength(3);
+    gate.setUser(bob);
+    expect((await b).status).toBe(401);
+    await answer(2, 401);
+    expect((await a).status).toBe(401);
+    expect(gate.ended()).toBeNull();
+    expect(calls).toHaveLength(3);
+  });
+
+  it("spends nothing on a resume with no user", async () => {
+    const { gate, calls, post, answer } = open();
+    gate.setUser(null);
+    expect(gate.resume(ann.id)).toBe(false);
+    gate.setUser(ann);
+    const a = post("a");
+    await answer(0, 401);
+    expect(gate.ended()).toEqual(ann);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    await answer(1, 200);
+    expect((await a).status).toBe(200);
+    expect(calls).toHaveLength(2);
+  });
+
+  it.each([
+    ["refused before", false],
+    ["never sent", true],
+  ])("drops an aborted held request: %s", async (_name, neverSent) => {
+    const { gate, calls, request, post, answer, bodies } = open();
+    const controller = new AbortController();
+    const reason = new Error("page left");
+    if (neverSent) {
+      const read = request(at("list"));
+      await answer(0, 401);
+      await read;
+    }
+    const a = post("a", controller.signal);
+    if (!neverSent) await answer(0, 401);
+    const b = post("b");
+    controller.abort(reason);
+    await expect(a).rejects.toBe(reason);
+    expect(gate.ended()).toEqual(ann);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    expect(calls).toHaveLength(2);
+    expect((await bodies())[1]).toBe("b");
+    await answer(1, 200);
+    expect((await b).status).toBe(200);
+  });
+
+  it("rejects at once a request already aborted", async () => {
+    const { gate, calls, request, post, answer } = open();
+    const read = request(at("list"));
+    await answer(0, 401);
+    await read;
+    const controller = new AbortController();
+    const reason = new Error("page left");
+    controller.abort(reason);
+    await expect(post("a", controller.signal)).rejects.toBe(reason);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    expect(calls).toHaveLength(1);
+  });
+
+  it.each([200, 401])("sends a late refused write once more with no window (second answer %i)", async (second) => {
+    const { gate, calls, post, answer, bodies } = open();
+    const a = post("a");
+    const x = post("x");
+    await answer(0, 401);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    await answer(2, 200);
+    await a;
+    const heard = vi.fn();
+    gate.subscribe(heard);
+    await answer(1, 401);
+    expect(gate.ended()).toBeNull();
+    expect(heard).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(4);
+    expect((await bodies())[3]).toBe("x");
+    await answer(3, second);
+    expect((await x).status).toBe(second);
+    expect(gate.ended()).toEqual(second === 401 ? ann : null);
+    expect(calls).toHaveLength(4);
+  });
+
+  it("keeps a late write held while the window is open again", async () => {
+    const { gate, calls, post, answer } = open();
+    const a = post("a");
+    const x = post("x");
+    await answer(0, 401);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    await answer(2, 401);
+    await a;
+    const seen = watch(x);
+    await answer(1, 401);
+    expect(calls).toHaveLength(3);
+    expect(seen.done).toBe(false);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    expect(calls).toHaveLength(4);
+    await answer(3, 200);
+    expect((await x).status).toBe(200);
+  });
+
+  it("gives a late refused read its 401 with no window", async () => {
+    const { gate, calls, request, post, answer } = open();
+    const read = request(at("list"));
+    const a = post("a");
+    await answer(1, 401);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    await answer(2, 200);
+    await a;
+    await answer(0, 401);
+    expect((await read).status).toBe(401);
+    expect(gate.ended()).toBeNull();
+    expect(calls).toHaveLength(3);
+  });
+
+  it.each([
+    ["GET", null],
+    ["GET", bob],
+    ["POST", null],
+    ["POST", bob],
+  ])("ignores a 401 that belongs to the previous user: %s, then %j", async (method, next) => {
+    const { gate, calls, request, answer } = open();
+    const old = request(at("things"), { method });
+    gate.setUser(next);
+    await answer(0, 401);
+    expect((await old).status).toBe(401);
+    expect(gate.ended()).toBeNull();
+    expect(calls).toHaveLength(1);
+  });
+
+  it("queues a new write behind the held ones while they are being sent", async () => {
+    const { gate, calls, post, answer, bodies } = open();
+    const a = post("a");
+    const b = post("b");
+    await answer(0, 401);
+    await answer(1, 401);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    expect(calls).toHaveLength(3);
+    const c = post("c");
+    await settle();
+    expect(calls).toHaveLength(3);
+    await answer(2, 200);
+    expect(calls).toHaveLength(4);
+    await answer(3, 200);
+    expect(calls).toHaveLength(5);
+    await answer(4, 200);
+    expect([(await a).status, (await b).status, (await c).status]).toEqual([200, 200, 200]);
+    expect(await bodies()).toEqual(["a", "b", "a", "b", "c"]);
+    const d = post("d");
+    await settle();
+    expect(calls).toHaveLength(6);
+    await answer(5, 200);
+    expect((await d).status).toBe(200);
+  });
+});
