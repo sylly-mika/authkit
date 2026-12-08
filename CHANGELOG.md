@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.9.0
+
+A sign-in window for a page whose session has ended, as a React package. No Go code changes and there is no new migration: `CheckSchema` still wants version 7. No new Go dependency.
+
+`js`: the new package `@sylly-mika/authkit`, attached to the release as `sylly-mika-authkit-0.9.0.tgz`; its peers are `react` and `react-dom`. `createSessionGate` wraps `fetch`: once a request is answered 401 while a user is set, writes wait and `SignInWindow` covers the page, blurred and `inert`. When the same person signs in, the waiting writes are sent, once each and in order; when another person signs in, the page reloads and nothing is sent. `defaultLabels` holds the English texts. The package logs and stores nothing.
+
 ## v0.8.1
 
 Keeping closed invites. No existing signature, default or error text changes, and there is no new migration: `CheckSchema` still wants version 7. No new dependency.
