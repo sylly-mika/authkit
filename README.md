@@ -16,6 +16,9 @@ sign-in, passkeys, second factors, registration, OIDC sign-in, invites and
 email change are modules (`password`, `passkey`, `secondfactor`, `register`,
 `oidc`, `invite`, `emailchange`); an app links only the modules it imports.
 
+The repository also holds a React package: a
+[sign-in window](#sign-in-window-for-react) for a page whose session has ended.
+
 What it does not do:
 
 - It never opens a transaction and never sets a row-level security (RLS)
@@ -1163,12 +1166,109 @@ are the ones echov5's documentation suggests; elsewhere they are your choice.
 | `ErrSchemaBehind` (an `error`) | `CheckSchema` | run the migrations |
 | `ErrAttached` (an `error`) | `Attach`, a module's `New` | that module is already attached to this `Service` |
 
+## Sign-in window for React
+
+`js/` holds `@sylly-mika/authkit`, a React package for a page whose session has
+ended. It lays a sign-in window over the page, so that a half-filled form stays
+where it was. It does not need the Go module: it works with any server that
+answers 401 once a session has ended.
+
+It is not on the npm registry. Each release carries it as a file. `react` and
+`react-dom` 19.2.7 or later come from your app.
+
+```sh
+npm install https://github.com/sylly-mika/authkit/releases/download/v0.9.0/sylly-mika-authkit-0.9.0.tgz
+```
+
+Make one gate and send your requests through it:
+
+```ts
+import { createSessionGate } from "@sylly-mika/authkit";
+
+export const gate = createSessionGate({
+  ignore: (url) => new URL(url, location.href).pathname.startsWith("/auth/"),
+});
+export const send = gate.wrap(fetch);
+```
+
+Tell it who is signed in with `gate.setUser({ id, email })`, and
+`gate.setUser(null)` after a sign-out. Then mount the window, `SignInWindow`
+from the same package (`login`, `setCurrentUser` and `showSignInPage` are your
+own):
+
+```tsx
+<SignInWindow
+  gate={gate}
+  signIn={async (email, password) => {
+    const next = await login(email, password);
+    return { userId: next.id, accept: () => setCurrentUser(next) };
+  }}
+  onLeave={() => {
+    gate.setUser(null);
+    showSignInPage();
+  }}
+/>
+```
+
+What happens:
+
+- The session counts as ended when a request sent through the gate is answered
+  401 while a user is set and `ignore` does not match its URL.
+- A `GET`, `HEAD` or `OPTIONS` request gets its 401 at once and is never sent
+  again.
+- A request with any other method that is answered 401 waits. A new one is not
+  even sent while the window is open or waiting requests are being sent: it
+  joins them.
+- When the same person signs in, the waiting requests are sent by themselves,
+  one at a time, in order, and each caller gets its answer. One that is answered
+  401 again gives that 401 to its caller, the window opens again and the others
+  keep waiting.
+- When another person signs in, nothing waiting is sent and the page reloads.
+- `setUser(null)` gives each waiting caller its 401.
+- A request whose `signal` aborts while it waits is dropped.
+- The page behind the window is blurred and `inert`. The window cannot be
+  closed: the person signs in, or leaves for your sign-in page.
+
+What your app must do:
+
+- Call `setUser` as soon as you know who is signed in, before the components
+  that send requests render. An effect in a parent component is too late: it
+  runs after its children's effects.
+- `ignore` every URL used to sign in or out, or the sign-in call waits behind
+  itself.
+- In `signIn`, do not take over the new session: do that in `accept`, which the
+  window calls only for the same person. `userId` is the same value as the `id`
+  you give `setUser`.
+- Answer 401 before the server does any work for a request, because that request
+  is sent again. It may be hours old by then.
+- Mount one `SignInWindow` per page.
+- If you use native modal dialogs or popovers, close them when `gate.ended()` is
+  set, because the browser draws them above the window. `gate.subscribe` tells
+  you when it changes.
+
+The window asks for an email address and a password. It has no second step,
+passkey or provider sign-in: for an account that needs one, let `signIn` throw,
+and the person leaves for your sign-in page.
+
+`errorText(error)` gives the text shown when `signIn` throws. `labels` replaces
+any of the English texts in `defaultLabels`. `reload` replaces the page reload.
+To style the window, pass `className` or set `--aksw-surface`, `--aksw-text`,
+`--aksw-accent`, `--aksw-accent-text`, `--aksw-danger`, `--aksw-border` and
+`--aksw-radius`. The window is added to `document.body`, so set a variable on
+`:root` or in your class, not on a parent of the component. It brings its own
+`<style>` element, which a content security policy must allow.
+
 ## Upgrading
 
 Each release may add migrations. After every upgrade, rerun `authkit-gen`
 with the same flags and lock file, and apply the new migrations before
 deploying; otherwise `CheckSchema` refuses to start with `ErrSchemaBehind`.
 See `CHANGELOG.md` for the full list of changes.
+
+**v0.9.0.** No migration and no Go change. Run
+`go get github.com/sylly-mika/authkit@v0.9.0`. New and opt-in: the React package
+`@sylly-mika/authkit`, a [sign-in window](#sign-in-window-for-react) for a page
+whose session has ended.
 
 **v0.8.1.** No migration and no signature or default change. Run `go get github.com/sylly-mika/authkit@v0.8.1`. New and opt-in: `Config.InviteRetention`, where zero is 30 days and a negative value keeps closed invites forever.
 
@@ -1277,6 +1377,12 @@ Tests live in `tests/`, in `password/`, `passkey/`, `secondfactor/`, `oidc/`,
 `register/` and `authkittest/oidcfake/`, and in
 the root `*_test.go` files. `TestModuleDeps` runs `go list` and skips when
 `go` is not on `PATH`.
+
+The React package is in `js/` and uses Node 22. There CI runs `npm ci`,
+`npm run typecheck`, `npm test`, `npm run build` and `npm run check:pack`.
+Pushing a tag `vX.Y.Z` builds the package and attaches it to that release. The
+tag must equal the `version` in `js/package.json`, so raise it in every release,
+also one that changes only Go.
 
 ## License
 
