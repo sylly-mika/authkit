@@ -180,8 +180,8 @@ export function createSessionGate(options: { ignore?: (url: string) => boolean }
       return false;
     }
     resumes += 1;
-    setEnded(null);
     void drain();
+    setEnded(null);
     return true;
   }
 

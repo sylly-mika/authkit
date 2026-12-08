@@ -814,6 +814,25 @@ describe("held writes after sign-in", () => {
     expect((await d).status).toBe(200);
   });
 
+  it("sends the held writes before the requests a listener makes as the window closes", async () => {
+    const { gate, calls, request, post, answer } = open();
+    const a = post("a");
+    await answer(0, 401);
+    const sent = () => calls.map((call) => call.request.url.split("/").pop());
+    gate.subscribe(() => {
+      void request(at("list"));
+      void post("c");
+    });
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    expect(sent()).toEqual(["a", "a"]);
+    await answer(1, 200);
+    expect(sent()).toEqual(["a", "a", "c"]);
+    await answer(2, 200);
+    expect(sent()).toEqual(["a", "a", "c", "list"]);
+    expect((await a).status).toBe(200);
+  });
+
   it("leaves a repeat answered 401 after the gate was spent unsettled", async () => {
     const { gate, calls, post, answer } = open();
     const listener = vi.fn();
