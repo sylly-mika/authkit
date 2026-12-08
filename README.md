@@ -1219,9 +1219,10 @@ What happens:
 - When the same person signs in, the waiting writes are sent by themselves, one
   at a time, in order. Then the waiting `GET`, `HEAD` and `OPTIONS` requests are
   sent, all at once. Each caller gets its answer. One that is answered 401 again
-  gives that 401 to its caller, the window opens again and the others keep
-  waiting. A page that polls should wait for one read before it starts the next,
-  or reads pile up while the window is open.
+  gives that 401 to its caller and the window opens again: writes not yet sent
+  keep waiting, and reads already sent get their own answers. A page that polls
+  should wait for one read before it starts the next, or reads pile up while
+  the window is open.
 - When another person signs in, nothing waiting is sent, the page reloads, and
   the waiting and new requests never settle.
 - `setUser(null)` gives each waiting caller its 401.
