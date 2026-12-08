@@ -1214,16 +1214,16 @@ What happens:
 
 - The session counts as ended when a request sent through the gate is answered
   401 while a user is set and `ignore` does not match its URL.
-- A `GET`, `HEAD` or `OPTIONS` request gets its 401 at once and is never sent
-  again.
-- A request with any other method that is answered 401 waits. A new one is not
-  even sent while the window is open or waiting requests are being sent: it
-  joins them.
-- When the same person signs in, the waiting requests are sent by themselves,
-  one at a time, in order, and each caller gets its answer. One that is answered
-  401 again gives that 401 to its caller, the window opens again and the others
-  keep waiting.
-- When another person signs in, nothing waiting is sent and the page reloads.
+- A request answered 401 waits. A new one, of any method, is not even sent while
+  the window is open or waiting requests are being sent: it joins them.
+- When the same person signs in, the waiting writes are sent by themselves, one
+  at a time, in order. Then the waiting `GET`, `HEAD` and `OPTIONS` requests are
+  sent, all at once. Each caller gets its answer. One that is answered 401 again
+  gives that 401 to its caller, the window opens again and the others keep
+  waiting. A page that polls should wait for one read before it starts the next,
+  or reads pile up while the window is open.
+- When another person signs in, nothing waiting is sent, the page reloads, and
+  the waiting and new requests never settle.
 - `setUser(null)` gives each waiting caller its 401.
 - A request whose `signal` aborts while it waits is dropped.
 - The page behind the window is blurred and `inert`. The window cannot be
@@ -1254,7 +1254,9 @@ The window asks for an email address and a password. It has no second step,
 passkey or provider sign-in: for an account that needs one, let `signIn` throw,
 and the person leaves for your sign-in page.
 
-`errorText(error)` gives the text shown when `signIn` throws. `labels` replaces
+`errorText(error)` gives the text shown when `signIn` throws. A throwing
+`errorText` shows the default sentence, and its error is rethrown outside the
+sign-in. `labels` replaces
 any of the English texts in `defaultLabels`. `reload` replaces the page reload.
 To style the window, pass `className` or set `--aksw-surface`, `--aksw-text`,
 `--aksw-accent`, `--aksw-accent-text`, `--aksw-danger`, `--aksw-border` and
