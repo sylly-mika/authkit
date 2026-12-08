@@ -399,7 +399,7 @@ describe("SignInWindow", () => {
   it("renders nothing on the server and the window on a client that mounts late", async () => {
     const gate = signedIn();
     await endSession(gate);
-    const element =<SignInWindow gate={gate} signIn={async () => result()} onLeave={() => {}} />;
+    const element = <SignInWindow gate={gate} signIn={async () => result()} onLeave={() => {}} />;
 
     expect(renderToString(element)).toBe("");
 
