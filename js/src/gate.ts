@@ -92,8 +92,9 @@ export function createSessionGate(options: { ignore?: (url: string) => boolean }
     // WHY: the caller adopts the new session right after resume, so no repeat may leave before resume returns.
     await null;
     while (endedUser === null) {
-      const held = queue.shift();
+      const held = queue.find((other) => !READS.has(other.request.method));
       if (held === undefined) break;
+      queue.splice(queue.indexOf(held), 1);
       leave(held);
       const person = people;
       const round = resumes;
@@ -107,6 +108,22 @@ export function createSessionGate(options: { ignore?: (url: string) => boolean }
       }
     }
     draining = false;
+    if (endedUser !== null || spent) return;
+    for (const held of queue.splice(0)) void repeatRead(held);
+  }
+
+  async function repeatRead(held: Held): Promise<void> {
+    leave(held);
+    const person = people;
+    const round = resumes;
+    try {
+      const response = await held.send(held.request);
+      if (spent) return;
+      if (response.status === 401 && person === people && round === resumes) end();
+      held.resolve(response);
+    } catch (error) {
+      held.reject(error);
+    }
   }
 
   function wrap(send: typeof fetch): typeof fetch {
@@ -116,13 +133,18 @@ export function createSessionGate(options: { ignore?: (url: string) => boolean }
       if (user === null || options.ignore?.(url)) return send(input, init);
       const person = people;
       const round = resumes;
+      if (spent) return forever();
       const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
       if (READS.has(method)) {
+        if (endedUser !== null || draining) return hold(new Request(input, init), send, null, order);
         const response = await send(input, init);
-        if (response.status === 401 && person === people && round === resumes) end();
-        return response;
+        if (spent) return forever();
+        if (response.status !== 401 || person !== people) return response;
+        const answer = hold(new Request(input, init), send, response, order);
+        if (round === resumes) end();
+        void drain();
+        return answer;
       }
-      if (spent) return forever();
       const request = new Request(input, init);
       // WHY: a new write must not overtake the held ones, or the older save would overwrite the newer.
       if (endedUser !== null || draining) return hold(request, send, null, order);

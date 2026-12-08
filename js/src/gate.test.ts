@@ -24,7 +24,8 @@ function signedIn(ignore?: (url: string) => boolean): SessionGate {
 }
 
 async function endSession(gate: SessionGate): Promise<void> {
-  await gate.wrap(answering(reply(401)))(THINGS);
+  void gate.wrap(answering(reply(401)))(THINGS);
+  await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 async function settled(promise: Promise<unknown>): Promise<boolean> {
@@ -110,20 +111,23 @@ describe("createSessionGate", () => {
   });
 
   it.each(["GET", "HEAD", "OPTIONS", "get"])(
-    "gives a read its 401 at once and reports the ended session (%s)",
+    "holds a read refused 401, sends it again on the same person's resume and reports the ended session (%s)",
     async (method) => {
       const gate = signedIn();
       const listener = vi.fn();
       gate.subscribe(listener);
-      const answer = reply(401);
       const init = { method };
-      const send = answering(answer);
-      expect(await gate.wrap(send)(THINGS, init)).toBe(answer);
+      const send = vi.fn<typeof fetch>().mockResolvedValueOnce(reply(401)).mockResolvedValueOnce(reply(200));
+      const read = gate.wrap(send)(THINGS, init);
+      expect(await settled(read)).toBe(false);
       expect(send).toHaveBeenCalledTimes(1);
       expect(send.mock.calls[0][0]).toBe(THINGS);
       expect(send.mock.calls[0][1]).toBe(init);
       expect(gate.ended()).toStrictEqual(ALICE);
       expect(listener).toHaveBeenCalledTimes(1);
+      expect(gate.resume(ALICE.id)).toBe(true);
+      expect((await read).status).toBe(200);
+      expect(send).toHaveBeenCalledTimes(2);
     },
   );
 
@@ -175,21 +179,22 @@ describe("createSessionGate", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  it("still sends a read after the session ended", async () => {
+  it("holds a read made after the session ended and sends it on the same person's resume", async () => {
     const gate = signedIn();
     await endSession(gate);
     const before = gate.ended();
     const listener = vi.fn();
     gate.subscribe(listener);
-    const ok = answering(reply(200));
-    const denied = answering(reply(401));
-    expect((await gate.wrap(ok)(THINGS, { method: "GET" })).status).toBe(200);
-    expect((await gate.wrap(denied)(THINGS, { method: "GET" })).status).toBe(401);
-    expect(ok).toHaveBeenCalledTimes(1);
-    expect(denied).toHaveBeenCalledTimes(1);
+    const send = answering(reply(200));
+    const read = gate.wrap(send)(THINGS, { method: "GET" });
+    expect(await settled(read)).toBe(false);
+    expect(send).not.toHaveBeenCalled();
     expect(before).toStrictEqual(ALICE);
     expect(gate.ended()).toBe(before);
     expect(listener).not.toHaveBeenCalled();
+    expect(gate.resume(ALICE.id)).toBe(true);
+    expect((await read).status).toBe(200);
+    expect(send).toHaveBeenCalledTimes(1);
   });
 
   it("tells listeners once when two writes in flight are both refused", async () => {
@@ -364,18 +369,20 @@ describe("held writes after sign-in", () => {
     await settle();
     expect(calls).toHaveLength(3);
     const read = request(at("list"));
-    await answer(3, 401);
-    expect((await read).status).toBe(401);
-    expect(gate.ended()).toEqual(ann);
+    await settle();
+    expect(calls).toHaveLength(3);
     expect(gate.resume(ann.id)).toBe(true);
     await settle();
-    expect(calls).toHaveLength(4);
+    expect(calls).toHaveLength(3);
     await answer(2, 401);
     expect((await a).status).toBe(401);
     expect(gate.ended()).toBeNull();
+    expect(calls).toHaveLength(4);
+    await answer(3, 200);
+    expect((await b).status).toBe(200);
     expect(calls).toHaveLength(5);
     await answer(4, 200);
-    expect((await b).status).toBe(200);
+    expect((await read).status).toBe(200);
   });
 
   const raw = new Uint8Array([0, 1, 255, 13, 10, 128]);
@@ -442,9 +449,8 @@ describe("held writes after sign-in", () => {
   ])("gives a refused repeat to its caller and stops: %s", async (_name, neverSent) => {
     const { gate, calls, request, post, answer, bodies } = open();
     if (neverSent) {
-      const read = request(at("list"));
+      void request(at("list"));
       await answer(0, 401);
-      await read;
     }
     const a = post("a");
     if (!neverSent) await answer(0, 401);
@@ -588,9 +594,8 @@ describe("held writes after sign-in", () => {
     const controller = new AbortController();
     const reason = new Error("page left");
     if (neverSent) {
-      const read = request(at("list"));
+      void request(at("list"));
       await answer(0, 401);
-      await read;
     }
     const a = post("a", controller.signal);
     if (!neverSent) await answer(0, 401);
@@ -607,17 +612,17 @@ describe("held writes after sign-in", () => {
   });
 
   it("rejects at once a request already aborted", async () => {
-    const { gate, calls, request, post, answer } = open();
-    const read = request(at("list"));
+    const { gate, calls, request, post, answer, bodies } = open();
+    void request(at("list"));
     await answer(0, 401);
-    await read;
     const controller = new AbortController();
     const reason = new Error("page left");
     controller.abort(reason);
     await expect(post("a", controller.signal)).rejects.toBe(reason);
     expect(gate.resume(ann.id)).toBe(true);
     await settle();
-    expect(calls).toHaveLength(1);
+    expect(calls).toHaveLength(2);
+    expect(await bodies()).not.toContain("a");
   });
 
   it.each([200, 401])("sends a late refused write once more with no window (second answer %i)", async (second) => {
@@ -662,7 +667,7 @@ describe("held writes after sign-in", () => {
     expect((await x).status).toBe(200);
   });
 
-  it("gives a late refused read its 401 with no window", async () => {
+  it.each([200, 401])("sends a late refused read once more with no window (second answer %i)", async (second) => {
     const { gate, calls, request, post, answer } = open();
     const read = request(at("list"));
     const a = post("a");
@@ -672,9 +677,10 @@ describe("held writes after sign-in", () => {
     await answer(2, 200);
     await a;
     await answer(0, 401);
-    expect((await read).status).toBe(401);
-    expect(gate.ended()).toBeNull();
-    expect(calls).toHaveLength(3);
+    expect(calls).toHaveLength(4);
+    await answer(3, second);
+    expect((await read).status).toBe(second);
+    expect(gate.ended()).toEqual(second === 401 ? ann : null);
   });
 
   it.each([
@@ -689,6 +695,96 @@ describe("held writes after sign-in", () => {
     await answer(0, 401);
     expect((await old).status).toBe(401);
     expect(gate.ended()).toBeNull();
+    expect(calls).toHaveLength(1);
+  });
+
+  it("sends two held reads together once the held writes are done", async () => {
+    const { gate, calls, request, post, answer } = open();
+    const a = post("a");
+    await answer(0, 401);
+    const first = request(at("list"));
+    const second = request(at("items"));
+    await settle();
+    expect(calls).toHaveLength(1);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    expect(calls).toHaveLength(2);
+    await answer(1, 200);
+    expect((await a).status).toBe(200);
+    expect(calls).toHaveLength(4);
+    await answer(2, 200);
+    await answer(3, 201);
+    expect([(await first).status, (await second).status]).toEqual([200, 201]);
+  });
+
+  it("holds a read until the last of two held writes is sent", async () => {
+    const { gate, calls, request, post, answer } = open();
+    const a = post("a");
+    const b = post("b");
+    await answer(0, 401);
+    await answer(1, 401);
+    const read = request(at("list"));
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    expect(calls).toHaveLength(3);
+    await answer(2, 200);
+    expect(calls).toHaveLength(4);
+    await answer(3, 200);
+    expect(calls).toHaveLength(5);
+    await answer(4, 200);
+    expect([(await a).status, (await b).status, (await read).status]).toEqual([200, 200, 200]);
+  });
+
+  it("keeps the reads held when a write is answered 401 again during the repeats", async () => {
+    const { gate, calls, request, post, answer } = open();
+    const a = post("a");
+    const b = post("b");
+    await answer(0, 401);
+    await answer(1, 401);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    expect(calls).toHaveLength(3);
+    const read = request(at("list"));
+    await settle();
+    expect(calls).toHaveLength(3);
+    await answer(2, 401);
+    expect((await a).status).toBe(401);
+    expect(gate.ended()).toEqual(ann);
+    expect(calls).toHaveLength(3);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    expect(calls).toHaveLength(4);
+    await answer(3, 200);
+    expect((await b).status).toBe(200);
+    expect(calls).toHaveLength(5);
+    await answer(4, 200);
+    expect((await read).status).toBe(200);
+  });
+
+  it("drops a held read that is aborted and never sends it", async () => {
+    const { gate, calls, request, post, answer, bodies } = open();
+    const a = post("a");
+    await answer(0, 401);
+    const controller = new AbortController();
+    const reason = new Error("page left");
+    const read = request(at("list"), { signal: controller.signal });
+    controller.abort(reason);
+    await expect(read).rejects.toBe(reason);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    expect(calls).toHaveLength(2);
+    expect((await bodies())[1]).toBe("a");
+    await answer(1, 200);
+    expect((await a).status).toBe(200);
+  });
+
+  it("neither sends nor settles a read made after the gate is spent", async () => {
+    const { gate, calls, request, post, answer } = open();
+    post("a");
+    await answer(0, 401);
+    expect(gate.resume("u2")).toBe(false);
+    const read = request(at("list"));
+    expect(await settled(read)).toBe(false);
     expect(calls).toHaveLength(1);
   });
 
