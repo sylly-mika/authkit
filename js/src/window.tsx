@@ -69,7 +69,7 @@ function OpenWindow({
 
   function failureText(error: unknown): string {
     try {
-      return errorText?.(error) ?? words.failed;
+      return errorText?.(error) || words.failed;
     } catch (thrown) {
       // WHY: a throwing sentence must not leave the form stuck, so the error is rethrown outside the sign-in.
       queueMicrotask(() => {

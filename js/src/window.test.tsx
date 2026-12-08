@@ -33,7 +33,7 @@ function signedIn(): SessionGate {
 
 async function endSession(gate: SessionGate) {
   await act(async () => {
-    await gate.wrap(async () => status(401))(THINGS);
+    void gate.wrap(async () => status(401))(THINGS);
   });
 }
 
@@ -285,6 +285,34 @@ describe("SignInWindow", () => {
     await waitFor(() => expect(thrown).toEqual([failure]));
   });
 
+  it("shows the default sentence when the app's sentence is empty", async () => {
+    const errorText = vi.fn((_error: unknown) => "");
+    const { gate, signIn, user } = mount({ errorText });
+    signIn.mockRejectedValue(new Error("refused"));
+    await endSession(gate);
+
+    await signInAs(user);
+
+    expect((await screen.findByRole("alert")).textContent).toBe(defaultLabels.failed);
+  });
+
+  it("reloads the page once through its own reload when another person signs in", async () => {
+    const reloadPage = vi.fn<() => void>();
+    vi.stubGlobal("location", { ...window.location, reload: reloadPage });
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    const gate = signedIn();
+    const signIn = vi.fn<SignInWindowProps["signIn"]>(async () => result("user-bob"));
+    const user = userEvent.setup();
+    render(<SignInWindow gate={gate} signIn={signIn} onLeave={vi.fn<() => void>()} />);
+    await holdWrite(gate);
+
+    await signInAs(user);
+
+    await waitFor(() => expect(reloadPage).toHaveBeenCalledTimes(1));
+  });
+
   it("clears the password and locks the form while signing in", async () => {
     const { gate, signIn, user } = mount();
     signIn.mockRejectedValueOnce(new Error("refused")).mockReturnValueOnce(deferred().promise);
@@ -370,8 +398,8 @@ describe("SignInWindow", () => {
 
   it("renders nothing on the server and the window on a client that mounts late", async () => {
     const gate = signedIn();
-    await gate.wrap(async () => status(401))(THINGS);
-    const element = <SignInWindow gate={gate} signIn={async () => result()} onLeave={() => {}} />;
+    await endSession(gate);
+    const element =<SignInWindow gate={gate} signIn={async () => result()} onLeave={() => {}} />;
 
     expect(renderToString(element)).toBe("");
 
