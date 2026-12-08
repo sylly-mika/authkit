@@ -9,11 +9,13 @@ export type SessionGate = {
 };
 
 type Held = {
+  order: number;
   request: Request;
   send: typeof fetch;
   refused: Response | null;
   resolve: (response: Response) => void;
   reject: (reason: unknown) => void;
+  onAbort: () => void;
 };
 
 const READS = new Set(["GET", "HEAD", "OPTIONS"]);
@@ -29,38 +31,58 @@ export function createSessionGate(options: { ignore?: (url: string) => boolean }
   let draining = false;
   let people = 0;
   let resumes = 0;
+  let made = 0;
   const queue: Held[] = [];
   const listeners = new Set<() => void>();
 
   function setEnded(next: SessionUser | null): void {
     if (endedUser === next) return;
     endedUser = next;
-    for (const listener of [...listeners]) listener();
+    for (const listener of [...listeners]) {
+      try {
+        listener();
+      } catch (error) {
+        queueMicrotask(() => {
+          throw error;
+        });
+      }
+    }
   }
 
   function end(): void {
     if (endedUser === null) setEnded(user);
   }
 
-  function hold(request: Request, send: typeof fetch, refused: Response | null): Promise<Response> {
+  function leave(held: Held): void {
+    held.request.signal.removeEventListener("abort", held.onAbort);
+  }
+
+  function hold(request: Request, send: typeof fetch, refused: Response | null, order: number): Promise<Response> {
     return new Promise<Response>((resolve, reject) => {
       const { signal } = request;
       if (signal.aborted) {
         reject(signal.reason);
         return;
       }
-      const held: Held = { request, send, refused, resolve, reject };
-      queue.push(held);
-      signal.addEventListener(
-        "abort",
-        () => {
+      const held: Held = {
+        order,
+        request,
+        send,
+        refused,
+        resolve,
+        reject,
+        onAbort: () => {
           const index = queue.indexOf(held);
           if (index === -1) return;
           queue.splice(index, 1);
+          leave(held);
           reject(signal.reason);
         },
-        { once: true },
-      );
+      };
+      const at = queue.findIndex((other) => other.order > order);
+      if (at === -1) queue.push(held);
+      else queue.splice(at, 0, held);
+      signal.addEventListener("abort", held.onAbort, { once: true });
     });
   }
 
@@ -72,10 +94,12 @@ export function createSessionGate(options: { ignore?: (url: string) => boolean }
     while (endedUser === null) {
       const held = queue.shift();
       if (held === undefined) break;
+      leave(held);
       const person = people;
       const round = resumes;
       try {
         const response = await held.send(held.request);
+        if (response.status === 401 && spent) break;
         if (response.status === 401 && person === people && round === resumes) end();
         held.resolve(response);
       } catch (error) {
@@ -87,6 +111,7 @@ export function createSessionGate(options: { ignore?: (url: string) => boolean }
 
   function wrap(send: typeof fetch): typeof fetch {
     const gated: typeof fetch = async (input, init) => {
+      const order = ++made;
       const url = input instanceof Request ? input.url : String(input);
       if (user === null || options.ignore?.(url)) return send(input, init);
       const person = people;
@@ -100,11 +125,11 @@ export function createSessionGate(options: { ignore?: (url: string) => boolean }
       if (spent) return forever();
       const request = new Request(input, init);
       // WHY: a new write must not overtake the held ones, or the older save would overwrite the newer.
-      if (endedUser !== null || draining) return hold(request, send, null);
+      if (endedUser !== null || draining) return hold(request, send, null, order);
       const response = await send(request.clone());
       if (response.status !== 401 || person !== people) return response;
       if (spent) return forever();
-      const answer = hold(request, send, response);
+      const answer = hold(request, send, response, order);
       if (round === resumes) end();
       void drain();
       return answer;
@@ -119,6 +144,7 @@ export function createSessionGate(options: { ignore?: (url: string) => boolean }
     if (samePerson) return;
     people += 1;
     for (const held of queue.splice(0)) {
+      leave(held);
       held.resolve(held.refused ?? new Response(null, { status: 401 }));
     }
     setEnded(null);
@@ -128,7 +154,7 @@ export function createSessionGate(options: { ignore?: (url: string) => boolean }
     if (spent || user === null) return false;
     if (userId !== user.id) {
       spent = true;
-      queue.length = 0;
+      for (const held of queue.splice(0)) leave(held);
       return false;
     }
     resumes += 1;

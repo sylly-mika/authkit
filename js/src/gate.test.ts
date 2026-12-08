@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createSessionGate } from "./index.js";
 import type { SessionGate, SessionUser } from "./index.js";
 
@@ -286,7 +286,32 @@ describe("held writes after sign-in", () => {
     return seen;
   }
 
-  it("sends held writes once, one at a time, in queue order", async () => {
+  function stubMicrotasks(): Array<() => void> {
+    const queued: Array<() => void> = [];
+    vi.stubGlobal("queueMicrotask", (task: () => void) => {
+      queued.push(task);
+    });
+    return queued;
+  }
+
+  function thrownBy(tasks: Array<() => void>): unknown[] {
+    const thrown: unknown[] = [];
+    for (const task of tasks) {
+      try {
+        task();
+      } catch (error) {
+        thrown.push(error);
+      }
+    }
+    return thrown;
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("sends held writes once, one at a time, in the order they were made", async () => {
     const { gate, calls, post, answer, bodies } = open();
     const a = post("a");
     const b = post("b");
@@ -307,8 +332,8 @@ describe("held writes after sign-in", () => {
     await answer(3, 202);
     expect(calls).toHaveLength(5);
     await answer(4, 203);
-    expect([(await a).status, (await b).status, (await c).status]).toEqual([202, 201, 203]);
-    expect(await bodies()).toEqual(["a", "b", "b", "a", "c"]);
+    expect([(await a).status, (await b).status, (await c).status]).toEqual([201, 202, 203]);
+    expect(await bodies()).toEqual(["a", "b", "a", "b", "c"]);
   });
 
   it("gives a failed repeat its error and goes on", async () => {
@@ -363,7 +388,13 @@ describe("held writes after sign-in", () => {
       (request: typeof fetch) => {
         const form = new FormData();
         form.append("file", new File([raw], "part.bin", { type: "application/octet-stream" }));
-        return request(at("files"), { method: "POST", body: form });
+        return request(at("files"), {
+          method: "POST",
+          body: form,
+          credentials: "include",
+          keepalive: true,
+          headers: { "x-trace": "t-1" },
+        });
       },
     ],
     [
@@ -371,7 +402,13 @@ describe("held writes after sign-in", () => {
       new TextEncoder().encode(text),
       (request: typeof fetch) =>
         request(
-          new Request(at("things/1"), { method: "PATCH", headers: { "content-type": "application/json" }, body: text }),
+          new Request(at("things/1"), {
+            method: "PATCH",
+            headers: { "content-type": "application/json", "x-trace": "t-1" },
+            body: text,
+            credentials: "include",
+            keepalive: true,
+          }),
         ),
     ],
   ])("repeats the same bytes of %s", async (_name, carries, start) => {
@@ -386,6 +423,12 @@ describe("held writes after sign-in", () => {
     expect(again.method).toBe(first.method);
     expect(again.url).toBe(first.url);
     expect(again.headers.get("content-type")).toBe(first.headers.get("content-type"));
+    expect(first.credentials).toBe("include");
+    expect(again.credentials).toBe(first.credentials);
+    expect(first.keepalive).toBe(true);
+    expect(again.keepalive).toBe(first.keepalive);
+    expect(first.headers.get("x-trace")).toBe("t-1");
+    expect(again.headers.get("x-trace")).toBe(first.headers.get("x-trace"));
     const sent = new Uint8Array(await first.arrayBuffer());
     expect(sent.join(",")).toContain(carries.join(","));
     expect(new Uint8Array(await again.arrayBuffer())).toEqual(sent);
@@ -673,5 +716,199 @@ describe("held writes after sign-in", () => {
     expect(calls).toHaveLength(6);
     await answer(5, 200);
     expect((await d).status).toBe(200);
+  });
+
+  it("leaves a repeat answered 401 after the gate was spent unsettled", async () => {
+    const { gate, calls, post, answer } = open();
+    const listener = vi.fn();
+    gate.subscribe(listener);
+    const a = post("a");
+    const seen = watch(a);
+    await answer(0, 401);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    expect(calls).toHaveLength(2);
+    expect(gate.resume(bob.id)).toBe(false);
+    listener.mockClear();
+    await answer(1, 401);
+    expect(gate.ended()).toBeNull();
+    expect(listener).not.toHaveBeenCalled();
+    expect(seen.done).toBe(false);
+  });
+
+  it("keeps the write path and the other listeners going when a listener throws", async () => {
+    const queued = stubMicrotasks();
+    const error = new Error("listener failed");
+    const { gate, calls, post, answer } = open();
+    gate.subscribe(() => {
+      throw error;
+    });
+    const other = vi.fn();
+    gate.subscribe(other);
+    const a = post("a");
+    await answer(0, 401);
+    expect(other).toHaveBeenCalledTimes(1);
+    expect(gate.ended()).toEqual(ann);
+    expect(thrownBy(queued)).toEqual([error]);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    expect(calls).toHaveLength(2);
+    await answer(1, 200);
+    expect((await a).status).toBe(200);
+  });
+
+  it("keeps resume and the repeat going when a listener throws", async () => {
+    const queued = stubMicrotasks();
+    const error = new Error("listener failed");
+    const { gate, calls, post, answer } = open();
+    let broken = false;
+    gate.subscribe(() => {
+      if (broken) throw error;
+    });
+    const other = vi.fn();
+    gate.subscribe(other);
+    const a = post("a");
+    await answer(0, 401);
+    broken = true;
+    expect(gate.resume(ann.id)).toBe(true);
+    expect(other).toHaveBeenCalledTimes(2);
+    await settle();
+    expect(calls).toHaveLength(2);
+    expect(thrownBy(queued)).toEqual([error]);
+    await answer(1, 200);
+    expect((await a).status).toBe(200);
+  });
+
+  it("keeps a refused repeat's answer and the other listeners going when a listener throws", async () => {
+    const queued = stubMicrotasks();
+    const error = new Error("listener failed");
+    const { gate, post, answer } = open();
+    let broken = false;
+    gate.subscribe(() => {
+      if (broken) throw error;
+    });
+    const other = vi.fn();
+    gate.subscribe(other);
+    const a = post("a");
+    await answer(0, 401);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    broken = true;
+    await answer(1, 401);
+    expect((await a).status).toBe(401);
+    expect(gate.ended()).toEqual(ann);
+    expect(other).toHaveBeenCalledTimes(3);
+    expect(thrownBy(queued)).toEqual([error]);
+  });
+
+  it.each<[string, (gate: SessionGate, controller: AbortController) => void]>([
+    ["sent in the drain", (gate) => {
+      gate.resume(ann.id);
+    }],
+    ["dropped on a change of person", (gate) => {
+      gate.setUser(bob);
+    }],
+    ["dropped when the gate is spent", (gate) => {
+      gate.resume(bob.id);
+    }],
+    ["aborted", (_gate, controller) => {
+      controller.abort();
+    }],
+  ])("takes the abort listener off a held write that leaves the queue (%s)", async (_name, leave) => {
+    const made: Request[] = [];
+    const Recording = class extends Request {
+      constructor(input: RequestInfo | URL, init?: RequestInit) {
+        super(input, init);
+        made.push(this);
+      }
+    };
+    vi.stubGlobal("Request", Recording);
+    const { gate, post, answer } = open();
+    const controller = new AbortController();
+    const a = post("a", controller.signal);
+    void a.catch(() => {});
+    const sent = made[0]!.signal;
+    const add = vi.spyOn(sent, "addEventListener");
+    const remove = vi.spyOn(sent, "removeEventListener");
+    await answer(0, 401);
+    expect(add).toHaveBeenCalledTimes(1);
+    const listener = add.mock.calls[0]![1];
+    leave(gate, controller);
+    await settle();
+    expect(remove).toHaveBeenCalledWith("abort", listener);
+    expect(remove).toHaveBeenCalledTimes(1);
+  });
+
+  it("runs every listener on each change", async () => {
+    const gate = signedIn();
+    const first = vi.fn();
+    const second = vi.fn();
+    gate.subscribe(first);
+    gate.subscribe(second);
+    await endSession(gate);
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledTimes(1);
+    gate.setUser(null);
+    expect(first).toHaveBeenCalledTimes(2);
+    expect(second).toHaveBeenCalledTimes(2);
+  });
+
+  it("never sends or settles a write made after the gate is spent", async () => {
+    const { gate, calls, post, answer } = open();
+    const a = post("a");
+    await answer(0, 401);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    await answer(1, 200);
+    expect((await a).status).toBe(200);
+    expect(gate.resume(bob.id)).toBe(false);
+    const late = watch(post("late"));
+    await settle();
+    expect(calls).toHaveLength(2);
+    expect(late.done).toBe(false);
+  });
+
+  it("calls no console method and touches no storage in a whole round", async () => {
+    const touched: string[] = [];
+    const storage = (name: string) =>
+      new Proxy(
+        {},
+        {
+          get: (_target, key) => {
+            touched.push(`${name}.get ${String(key)}`);
+            return undefined;
+          },
+          set: (_target, key) => {
+            touched.push(`${name}.set ${String(key)}`);
+            return true;
+          },
+          has: (_target, key) => {
+            touched.push(`${name}.has ${String(key)}`);
+            return false;
+          },
+          deleteProperty: (_target, key) => {
+            touched.push(`${name}.delete ${String(key)}`);
+            return true;
+          },
+        },
+      );
+    vi.stubGlobal("localStorage", storage("localStorage"));
+    vi.stubGlobal("sessionStorage", storage("sessionStorage"));
+    const names = (Object.keys(console) as Array<keyof Console>).filter((name) => typeof console[name] === "function");
+    const spies = names.map((name) => vi.spyOn(console, name));
+    const { gate, calls, post, answer } = open();
+    const held = post("a");
+    await answer(0, 401);
+    const second = createSessionGate();
+    second.setUser(ALICE);
+    expect(second.resume(bob.id)).toBe(false);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    await answer(1, 401);
+    expect((await held).status).toBe(401);
+    gate.setUser(null);
+    expect(calls).toHaveLength(2);
+    expect(touched).toEqual([]);
+    for (const spy of spies) expect(spy).not.toHaveBeenCalled();
   });
 });
