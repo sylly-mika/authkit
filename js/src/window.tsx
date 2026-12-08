@@ -6,7 +6,7 @@ import { createPortal } from "react-dom";
 import type { SessionGate, SessionUser } from "./gate.js";
 import { defaultLabels } from "./labels.js";
 import type { SignInWindowLabels } from "./labels.js";
-import { coverPage, reloadPage } from "./page.js";
+import { coverPage } from "./page.js";
 import { windowStyles } from "./styles.js";
 
 export type SignInResult = { userId: string; accept: () => void };
@@ -36,7 +36,7 @@ function OpenWindow({
   errorText,
   labels,
   className,
-  reload,
+  reload = () => window.location.reload(),
 }: SignInWindowProps & { user: SessionUser }) {
   const words = { ...defaultLabels, ...labels };
   const titleId = useId();
@@ -67,6 +67,18 @@ function OpenWindow({
     };
   }, [host]);
 
+  function failureText(error: unknown): string {
+    try {
+      return errorText?.(error) ?? words.failed;
+    } catch (thrown) {
+      // WHY: a throwing sentence must not leave the form stuck, so the error is rethrown outside the sign-in.
+      queueMicrotask(() => {
+        throw thrown;
+      });
+      return words.failed;
+    }
+  }
+
   async function submit(event: { preventDefault: () => void }) {
     event.preventDefault();
     if (inFlight.current) return;
@@ -79,7 +91,7 @@ function OpenWindow({
     try {
       result = await signIn(email, secret);
     } catch (error) {
-      setFailure(errorText?.(error) ?? words.failed);
+      setFailure(failureText(error));
       passwordRef.current?.focus();
       return;
     } finally {
@@ -92,7 +104,7 @@ function OpenWindow({
       result.accept();
     } else {
       setOtherPerson(true);
-      reloadPage(reload);
+      reload();
     }
   }
 

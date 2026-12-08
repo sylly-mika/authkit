@@ -2,7 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { userEvent } from "@testing-library/user-event";
 import { renderToString } from "react-dom/server";
-import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { createSessionGate, defaultLabels, SignInWindow } from "./index.js";
 import type { SessionGate, SignInResult, SignInWindowProps } from "./index.js";
 
@@ -14,7 +14,14 @@ const status = (code: number) => new Response(null, { status: code });
 const result = (userId: string = ALICE.id) => ({ userId, accept: vi.fn<() => void>() });
 const host = () => document.querySelector("[data-authkit-window]");
 
+beforeEach(() => {
+  vi.spyOn(window, "addEventListener");
+});
+
 afterEach(() => {
+  for (const [type, listener, options] of vi.mocked(window.addEventListener).mock.calls) {
+    if (type === "beforeunload") window.removeEventListener(type, listener, options);
+  }
   vi.restoreAllMocks();
 });
 
@@ -192,10 +199,10 @@ describe("SignInWindow", () => {
   });
 
   it("lets no leave-the-page prompt of the app run on that reload", async () => {
+    const { gate, signIn, reload, user } = mount();
     const guard = vi.fn();
     window.addEventListener("beforeunload", guard);
     onTestFinished(() => window.removeEventListener("beforeunload", guard));
-    const { gate, signIn, reload, user } = mount();
     reload.mockImplementation(() => {
       window.dispatchEvent(new Event("beforeunload", { cancelable: true }));
     });
@@ -246,6 +253,36 @@ describe("SignInWindow", () => {
     expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled();
     expect(reload).not.toHaveBeenCalled();
     if (errorText !== undefined) expect(errorText).toHaveBeenCalledWith(refused);
+  });
+
+  it("shows the default sentence and rethrows when the app's sentence throws", async () => {
+    const thrown: unknown[] = [];
+    const queue = queueMicrotask;
+    vi.spyOn(globalThis, "queueMicrotask").mockImplementation((task) => {
+      queue(() => {
+        try {
+          task();
+        } catch (error) {
+          thrown.push(error);
+        }
+      });
+    });
+    const failure = new Error("app failed");
+    const errorText = vi.fn((_error: unknown) => {
+      throw failure;
+    });
+    const { gate, signIn, reload, user } = mount({ errorText });
+    signIn.mockRejectedValue(new Error("refused"));
+    await endSession(gate);
+
+    await signInAs(user);
+
+    expect((await screen.findByRole("alert")).textContent).toBe(defaultLabels.failed);
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByLabelText("Password")).toHaveFocus();
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled();
+    expect(reload).not.toHaveBeenCalled();
+    await waitFor(() => expect(thrown).toEqual([failure]));
   });
 
   it("clears the password and locks the form while signing in", async () => {

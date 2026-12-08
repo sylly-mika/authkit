@@ -35,8 +35,3 @@ export function coverPage(keep: HTMLElement): () => void {
     marked.clear();
   };
 }
-
-export function reloadPage(reload: () => void = () => window.location.reload()): void {
-  window.addEventListener("beforeunload", (event) => event.stopImmediatePropagation(), true);
-  reload();
-}

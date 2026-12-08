@@ -170,5 +170,11 @@ export function createSessionGate(options: { ignore?: (url: string) => boolean }
     };
   }
 
+  if (typeof window !== "undefined") {
+    window.addEventListener("beforeunload", (event) => {
+      if (spent) event.stopImmediatePropagation();
+    });
+  }
+
   return { wrap, setUser, subscribe, ended: () => endedUser, resume };
 }

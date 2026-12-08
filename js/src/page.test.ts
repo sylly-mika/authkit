@@ -1,10 +1,19 @@
-import { afterEach, expect, it, vi } from "vitest";
-import { coverPage, reloadPage } from "./page.js";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createSessionGate } from "./index.js";
+import { coverPage } from "./page.js";
 
 const cleanups: Array<() => void> = [];
 
+beforeEach(() => {
+  vi.spyOn(window, "addEventListener");
+});
+
 afterEach(() => {
   cleanups.splice(0).forEach((cleanup) => cleanup());
+  for (const [type, listener, options] of vi.mocked(window.addEventListener).mock.calls) {
+    if (type === "beforeunload") window.removeEventListener(type, listener, options);
+  }
+  vi.restoreAllMocks();
   document.body.replaceChildren();
   vi.unstubAllGlobals();
 });
@@ -142,23 +151,25 @@ it("gives the keys back on release", () => {
   }
 });
 
-it("reloads once, past the page's own leave prompt", () => {
+it("runs the page's own leave prompt before the gate is spent", () => {
+  const gate = createSessionGate();
+  gate.setUser({ id: "user-alice", email: "alice@example.com" });
   const leavePrompt = vi.fn((event: Event) => event.preventDefault());
   listen(window, "beforeunload", leavePrompt);
   const leaving = new Event("beforeunload", { cancelable: true });
-  const reload = vi.fn(() => {
-    window.dispatchEvent(leaving);
-  });
-  reloadPage(reload);
-  expect(reload).toHaveBeenCalledTimes(1);
-  expect(leavePrompt).not.toHaveBeenCalled();
-  expect(leaving.defaultPrevented).toBe(false);
+  window.dispatchEvent(leaving);
+  expect(leavePrompt).toHaveBeenCalledTimes(1);
+  expect(leaving.defaultPrevented).toBe(true);
 });
 
-it("reloads through location.reload by default", () => {
-  const fakeLocation = { reload: vi.fn() };
-  vi.stubGlobal("location", fakeLocation);
-  reloadPage();
-  expect(fakeLocation.reload).toHaveBeenCalledTimes(1);
-  expect(fakeLocation.reload.mock.contexts[0]).toBe(fakeLocation);
+it("stops the page's own leave prompt once another person signs in", () => {
+  const gate = createSessionGate();
+  gate.setUser({ id: "user-alice", email: "alice@example.com" });
+  const leavePrompt = vi.fn((event: Event) => event.preventDefault());
+  listen(window, "beforeunload", leavePrompt);
+  expect(gate.resume("user-bob")).toBe(false);
+  const leaving = new Event("beforeunload", { cancelable: true });
+  window.dispatchEvent(leaving);
+  expect(leavePrompt).not.toHaveBeenCalled();
+  expect(leaving.defaultPrevented).toBe(false);
 });
