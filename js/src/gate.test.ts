@@ -778,6 +778,62 @@ describe("held writes after sign-in", () => {
     expect((await a).status).toBe(200);
   });
 
+  it("repeats a held read with the headers, credentials and cache it was made with", async () => {
+    const { gate, calls, request, post, answer } = open();
+    const a = post("a");
+    await answer(0, 401);
+    const read = request(at("list"), {
+      headers: { "X-View": "grid" },
+      credentials: "include",
+      cache: "no-store",
+    });
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    await answer(1, 200);
+    expect((await a).status).toBe(200);
+    const repeat = calls[2]!.request;
+    expect(repeat.headers.get("X-View")).toBe("grid");
+    expect(repeat.credentials).toBe("include");
+    expect(repeat.cache).toBe("no-store");
+    await answer(2, 200);
+    expect((await read).status).toBe(200);
+  });
+
+  it("leaves a read unsettled when another person signs in while the read is in flight", async () => {
+    const { gate, calls, request, answer } = open();
+    const read = request(at("list"));
+    const seen = watch(read);
+    await settle();
+    expect(calls).toHaveLength(1);
+    expect(gate.resume(bob.id)).toBe(false);
+    await answer(0, 200);
+    expect(seen.done).toBe(false);
+  });
+
+  it("leaves a read's repeat unsettled when another person signs in while the repeat is in flight", async () => {
+    const { gate, calls, request, post, answer } = open();
+    void post("a");
+    await answer(0, 401);
+    const read = request(at("list"));
+    const seen = watch(read);
+    expect(gate.resume(ann.id)).toBe(true);
+    await settle();
+    await answer(1, 200);
+    expect(calls).toHaveLength(3);
+    expect(gate.resume(bob.id)).toBe(false);
+    await answer(2, 200);
+    expect(seen.done).toBe(false);
+  });
+
+  it("neither sends nor settles a read made after another person signs in while the session has not ended", async () => {
+    const { gate, calls, request } = open();
+    expect(gate.resume(bob.id)).toBe(false);
+    expect(gate.ended()).toBeNull();
+    const read = request(at("list"));
+    expect(await settled(read)).toBe(false);
+    expect(calls).toHaveLength(0);
+  });
+
   it("neither sends nor settles a read made after the gate is spent", async () => {
     const { gate, calls, request, post, answer } = open();
     post("a");
