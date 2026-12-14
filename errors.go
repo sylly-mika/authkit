@@ -115,6 +115,9 @@ const (
 	ResultInviteAccepted   = "invite_accepted"
 	ResultReverified       = "reverified"
 	ResultEmailChanged     = "email_changed"
+
+	ResultDeviceTrusted   = "device_trusted"
+	ResultDeviceForgotten = "device_forgotten"
 )
 
 // Event.Source values: the Service method that recorded the event.
@@ -143,6 +146,7 @@ const (
 	SourceInvite          = "invite"
 	SourceReverify        = "reverify"
 	SourceEmailChange     = "email_change"
+	SourceDevice          = "device"
 )
 
 // Revoke reasons, as auth_sessions_revoke_reason lists them.

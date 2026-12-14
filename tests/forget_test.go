@@ -55,6 +55,7 @@ var forgetChecks = []forgetCheck{
 	{"auth_ceremonies", "principal_id = $1", forgetByPrincipal, 1},
 	{"auth_identities", "principal_id = $1", forgetByPrincipal, 1},
 	{"auth_email_changes", "principal_id = $1", forgetByPrincipal, 1},
+	{"auth_devices", "principal_id = $1", forgetByPrincipal, 1},
 	{"auth_registrations", "email = $1", forgetByLogin, 1},
 	{"auth_invites", "email = $1", forgetByLogin, 1},
 }
@@ -92,6 +93,7 @@ func (w *world) seedForget(login string) forgetIDs {
 	w.D.Exec(w.T, `INSERT INTO auth_registrations (id, audience, email, created_at, expires_at) VALUES ($1, 'staff', $2, $3, $4)`, uuid.New(), f.login, now, now.Add(time.Hour))
 	w.D.Exec(w.T, `INSERT INTO auth_invites (id, audience, email, created_at, expires_at) VALUES ($1, 'staff', $2, $3, $4)`, f.invite, f.login, now, now.Add(72*time.Hour))
 	w.D.Exec(w.T, `INSERT INTO auth_email_changes (principal_id, audience, old_email, new_email, session_id, created_at, expires_at) VALUES ($1, 'staff', $2, $3, $4, $5, $6)`, f.principal, f.login, "new-"+f.login, f.session, now, now.Add(24*time.Hour))
+	w.D.Exec(w.T, `INSERT INTO auth_devices (id, token_hash, principal_id, audience, created_at, last_seen_at, expires_at) VALUES ($1, $2, $3, 'staff', $4, $4, $5)`, uuid.New(), hash("device"), f.principal, now, now.Add(time.Hour))
 	return f
 }
 

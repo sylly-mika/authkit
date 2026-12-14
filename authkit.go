@@ -113,10 +113,12 @@ type systemClock struct{}
 func (systemClock) Now() time.Time { return time.Now() }
 
 // Meta is the request's client IP and user agent, stored with sessions and
-// sign-in events.
+// sign-in events, and its remembered-device token, of which only a hash is stored.
 type Meta struct {
 	IP        string
 	UserAgent string
+	// DeviceToken is the remembered-device cookie, as Result.DeviceToken gave it; authkit stores only its hash.
+	DeviceToken string
 }
 
 // TokenPair is a session's access token and its rotating refresh token.
@@ -155,6 +157,10 @@ type Result struct {
 	RecoveryCodes []string
 	// RecoveryCodesLeft is set when a recovery code was spent.
 	RecoveryCodesLeft *int
+	// DeviceToken is a new device token (device Trust), returned once: set it as a long-lived HttpOnly cookie.
+	DeviceToken string
+	// DeviceExpiresAt is when DeviceToken stops being trusted.
+	DeviceExpiresAt time.Time
 }
 
 // Claims is the session the Result names, as the account methods take it
@@ -308,10 +314,10 @@ const mailCountRetention = 48 * time.Hour
 // days, invites InviteRetention after they expired, were accepted or were
 // revoked (none when it is negative), passkey and OIDC ceremonies and
 // second-step challenges an hour past their expiry (OIDC ceremonies also an
-// hour after their use), registrations and email changes past their expiry,
-// mail counts 48 hours after their window began, and sign-in events older
-// than EventRetention unless it is negative. The app's worker runs it with no
-// workspace bound.
+// hour after their use), registrations, email changes and devices past their
+// expiry, mail counts 48 hours after their window began, and sign-in events
+// older than EventRetention unless it is negative. The app's worker runs it
+// with no workspace bound.
 func (s *Service) Prune(ctx context.Context, q db.Querier) error {
 	q = s.names.Q(q)
 	if err := db.RequireTx(q); err != nil {
@@ -345,6 +351,9 @@ func (s *Service) Prune(ctx context.Context, q db.Querier) error {
 		}
 	}
 	if _, err := q.Exec(ctx, `DELETE FROM auth_email_changes WHERE expires_at < $1`, now); err != nil {
+		return err
+	}
+	if _, err := q.Exec(ctx, `DELETE FROM auth_devices WHERE expires_at < $1`, now); err != nil {
 		return err
 	}
 	if _, err := q.Exec(ctx, `DELETE FROM auth_mail_counts WHERE window_started_at < $1`, now.Add(-mailCountRetention)); err != nil {

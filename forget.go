@@ -86,5 +86,9 @@ func (s *Service) Forget(ctx context.Context, q db.Querier, p Principal) (Forgot
 		return Forgotten{}, err
 	}
 	out.Sessions = int(sessions)
+	// WHY: after the sessions, the order Trust and Forget lock them in, so a racing one cannot deadlock.
+	if _, err := q.Exec(ctx, `DELETE FROM auth_devices WHERE principal_id = $1`, p.ID); err != nil {
+		return Forgotten{}, err
+	}
 	return out, nil
 }
