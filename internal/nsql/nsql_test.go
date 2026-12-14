@@ -70,7 +70,7 @@ func TestRewriteQualifiesEveryTable(t *testing.T) {
 		"schema", "sessions", "tokens", "events", "throttle", "credentials", "passkeys",
 		"passkey_ceremonies", "second_factors", "recovery_codes", "second_step_challenges",
 		"email_codes", "ceremonies", "identities", "registrations", "mail_counts",
-		"invites", "email_changes",
+		"invites", "email_changes", "devices",
 	}
 	for _, n := range names {
 		in := "DELETE FROM auth_" + n + " WHERE true"
