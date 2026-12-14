@@ -116,8 +116,11 @@ const (
 	ResultReverified       = "reverified"
 	ResultEmailChanged     = "email_changed"
 
-	ResultDeviceTrusted   = "device_trusted"
-	ResultDeviceForgotten = "device_forgotten"
+	ResultDeviceTrusted       = "device_trusted"
+	ResultDeviceForgotten     = "device_forgotten"
+	ResultDeviceConfirmSent   = "device_confirm_sent"
+	ResultDeviceConfirmed     = "device_confirmed"
+	ResultDeviceConfirmFailed = "device_confirm_failed"
 )
 
 // Event.Source values: the Service method that recorded the event.

@@ -119,6 +119,8 @@ type Meta struct {
 	UserAgent string
 	// DeviceToken is the remembered-device cookie, as Result.DeviceToken gave it; authkit stores only its hash.
 	DeviceToken string
+	// TrustDevice asks VerifySecondStep to trust the device once the step passes; Result.DeviceToken then holds its token.
+	TrustDevice bool
 }
 
 // TokenPair is a session's access token and its rotating refresh token.
@@ -157,10 +159,12 @@ type Result struct {
 	RecoveryCodes []string
 	// RecoveryCodesLeft is set when a recovery code was spent.
 	RecoveryCodesLeft *int
-	// DeviceToken is a new device token (device Trust), returned once: set it as a long-lived HttpOnly cookie.
+	// DeviceToken is a new device token (device Trust, or VerifySecondStep with Meta.TrustDevice), returned once: set it as a long-lived HttpOnly cookie.
 	DeviceToken string
 	// DeviceExpiresAt is when DeviceToken stops being trusted.
 	DeviceExpiresAt time.Time
+	// DeviceTrusted is set when the sign-in came from a trusted device.
+	DeviceTrusted bool
 }
 
 // Claims is the session the Result names, as the account methods take it
@@ -185,6 +189,7 @@ type Service struct {
 	mu         sync.Mutex
 	attached   map[string]bool
 	verifier   SecondStepVerifier
+	devices    DeviceGate
 }
 
 // New builds the Service. It reads no database: the app calls CheckSchema at

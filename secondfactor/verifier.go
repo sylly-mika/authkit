@@ -66,6 +66,15 @@ func (v verifier) Verify(ctx context.Context, q db.Querier, principal uuid.UUID,
 	return v.m.checkFactor(ctx, q, principal, method, code, v.m.core.Now())
 }
 
+func (v verifier) VerifyDeviceCode(ctx context.Context, q db.Querier, principal uuid.UUID, code string) (bool, error) {
+	q = v.m.core.Q(q)
+	c, err := factor.CheckEmailCode(ctx, q, factor.DeriveKeys(v.m.r.Key).EmailKey, principal, factor.PurposeSignIn, code, v.m.core.Now(), v.m.r.MaxTries)
+	if err != nil {
+		return false, err
+	}
+	return c == factor.CodeOK, nil
+}
+
 func (v verifier) RecoveryCodesLeft(ctx context.Context, q db.Querier, principal uuid.UUID) (int, error) {
 	q = v.m.core.Q(q)
 	return factor.RecoveryCodesLeft(ctx, q, principal)

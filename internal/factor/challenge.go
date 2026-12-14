@@ -19,10 +19,12 @@ type Challenge struct {
 	Origin      string
 	ThrottleKey string
 	Tries       int
+	Reason      string
+	FirstFactor string
 }
 
 // CreateChallenge stores a new second-step challenge for principal and returns its raw token and expiry.
-func CreateChallenge(ctx context.Context, q db.Querier, r io.Reader, principal uuid.UUID, aud, origin, throttleKey string, now time.Time, ttl time.Duration) (raw string, exp time.Time, err error) {
+func CreateChallenge(ctx context.Context, q db.Querier, r io.Reader, principal uuid.UUID, aud, origin, reason, firstFactor, throttleKey string, now time.Time, ttl time.Duration) (raw string, exp time.Time, err error) {
 	if err := db.RequireTx(q); err != nil {
 		return "", time.Time{}, err
 	}
@@ -35,8 +37,8 @@ func CreateChallenge(ctx context.Context, q db.Querier, r io.Reader, principal u
 		return "", time.Time{}, err
 	}
 	exp = now.Add(ttl)
-	if _, err := q.Exec(ctx, `INSERT INTO auth_second_step_challenges (id, challenge_hash, principal_id, audience, origin, throttle_key, tries, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8)`,
-		id, hash, principal, aud, origin, throttleKey, now, exp); err != nil {
+	if _, err := q.Exec(ctx, `INSERT INTO auth_second_step_challenges (id, challenge_hash, principal_id, audience, origin, reason, first_factor, throttle_key, tries, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9, $10)`,
+		id, hash, principal, aud, origin, reason, firstFactor, throttleKey, now, exp); err != nil {
 		return "", time.Time{}, err
 	}
 	return raw, exp, nil
@@ -48,9 +50,9 @@ func LockChallenge(ctx context.Context, q db.Querier, raw, aud string, now time.
 		return Challenge{}, false, err
 	}
 	var ch Challenge
-	err := q.QueryRow(ctx, `SELECT id, principal_id, origin, throttle_key, tries FROM auth_second_step_challenges
+	err := q.QueryRow(ctx, `SELECT id, principal_id, origin, throttle_key, tries, reason, first_factor FROM auth_second_step_challenges
 		WHERE challenge_hash = $1 AND audience = $2 AND used_at IS NULL AND expires_at > $3 AND tries < $4 FOR UPDATE`,
-		token.Hash(raw), aud, now, maxTries).Scan(&ch.ID, &ch.PrincipalID, &ch.Origin, &ch.ThrottleKey, &ch.Tries)
+		token.Hash(raw), aud, now, maxTries).Scan(&ch.ID, &ch.PrincipalID, &ch.Origin, &ch.ThrottleKey, &ch.Tries, &ch.Reason, &ch.FirstFactor)
 	if errors.Is(err, db.ErrNoRows) {
 		return Challenge{}, false, nil
 	}

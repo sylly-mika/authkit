@@ -40,6 +40,43 @@ func (c *Core) SetVerifier(v SecondStepVerifier) error {
 	return nil
 }
 
+// DeviceGate is the core's view of remembered devices; the device module supplies it.
+type DeviceGate interface {
+	// Asks reports whether a sign-in under aud whose first factor is f must come from a trusted device.
+	Asks(aud Audience, f FactorKind) bool
+	// Trusted reports whether raw names a live device of principal under aud; it locks nothing.
+	Trusted(ctx context.Context, q db.Querier, principal uuid.UUID, aud Audience, raw string, now time.Time) (bool, error)
+	// Seen reports whether raw names a live device of principal under aud and, when it does, sets its last-seen time to now.
+	Seen(ctx context.Context, q db.Querier, principal uuid.UUID, aud Audience, raw string, now time.Time) (bool, error)
+	// Trust stores a new device of principal under aud, replacing the one m.DeviceToken names, and returns its token once.
+	Trust(ctx context.Context, q db.Querier, principal uuid.UUID, aud Audience, m Meta, now time.Time) (raw string, exp time.Time, err error)
+}
+
+// DeviceCodeVerifier checks the emailed code of a new-device step, for a principal that may hold no email factor; the secondfactor module's verifier implements it.
+type DeviceCodeVerifier interface {
+	VerifyDeviceCode(ctx context.Context, q db.Querier, principal uuid.UUID, code string) (ok bool, err error)
+}
+
+// SetDeviceGate gives the core its device gate, once, before the Service serves requests.
+func (c *Core) SetDeviceGate(g DeviceGate) error {
+	s := c.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if g == nil {
+		return errors.New("authkit: SetDeviceGate needs a gate")
+	}
+	if s.devices != nil {
+		return ErrAttached
+	}
+	s.devices = g
+	return nil
+}
+
+// WHY: invite, registration, reset and OIDC sign-ins prove a mailbox or an outside account; only password and passkey sign-ins ask.
+func (s *Service) asksDevice(src string, aud Audience, f FactorKind) bool {
+	return s.devices != nil && (src == SourceLogin || src == SourcePasskeyLogin) && s.devices.Asks(aud, f)
+}
+
 func sessionFactor(f FactorKind) FactorKind {
 	if f == FactorPassword {
 		return ""
@@ -97,22 +134,44 @@ func (c *Core) SignIn(ctx context.Context, q db.Querier, a *Attempt, p Principal
 	if off {
 		return Result{Refusal: ErrSecondFactorsOff}, nil
 	}
+	var trusted, newDevice bool
+	if len(methods) == 0 && s.asksDevice(a.src, a.aud, f) {
+		if trusted, err = s.devices.Trusted(ctx, q, p.ID, a.aud, a.m.DeviceToken, a.now); err != nil {
+			return Result{}, err
+		}
+		if !trusted {
+			if _, ok := s.verifier.(DeviceCodeVerifier); !ok {
+				return Result{Refusal: ErrSecondFactorsOff}, nil
+			}
+			newDevice = true
+		}
+	}
 	if a.commit != nil {
 		if err := a.commit(ctx, q); err != nil {
 			return Result{}, err
 		}
 	}
-	if len(methods) > 0 {
+	if len(methods) > 0 || newDevice {
 		key := a.key
 		if !a.keyed {
 			key = Normalize(p.Login)
 		}
-		return s.issueSecondStep(ctx, q, a.src, p, a.aud, "login", s.throttleKey(key), methods, adm.ScopeID, a.m, a.now)
+		reason, first := ReasonSecondFactor, FactorKind("")
+		if newDevice {
+			methods, reason, first = []FactorKind{FactorEmail}, ReasonNewDevice, sessionFactor(f)
+		}
+		return s.issueSecondStep(ctx, q, a.src, p, a.aud, "login", reason, first, s.throttleKey(key), methods, adm.ScopeID, a.m, a.now)
 	}
 	res, err := s.openSession(ctx, q, p, a.aud, adm, a.m, a.now, sessionFactor(f))
 	if err != nil {
 		return Result{}, err
 	}
+	if trusted {
+		if _, err := s.devices.Seen(ctx, q, p.ID, a.aud, a.m.DeviceToken, a.now); err != nil {
+			return Result{}, err
+		}
+	}
+	res.DeviceTrusted = trusted
 	if a.counted {
 		if err := throttle.Clear(ctx, q, s.throttleKey(a.key), string(a.aud)); err != nil {
 			return Result{}, err
@@ -154,12 +213,23 @@ func (c *Core) signInReset(ctx context.Context, q db.Querier, a *Attempt, p Prin
 		}
 	}
 	if len(methods) > 0 {
-		return s.issueSecondStep(ctx, q, SourceCompleteReset, p, a.aud, "reset", s.throttleKey(Normalize(p.Login)), methods, adm.ScopeID, a.m, a.now)
+		return s.issueSecondStep(ctx, q, SourceCompleteReset, p, a.aud, "reset", ReasonSecondFactor, "", s.throttleKey(Normalize(p.Login)), methods, adm.ScopeID, a.m, a.now)
 	}
 	if s.cfg.Transport != TransportSession {
 		return Result{Principal: p}, nil
 	}
-	return s.openSignedIn(ctx, q, SourceCompleteReset, grant{p: p, aud: a.aud, adm: adm, m: a.m, now: a.now})
+	res, err := s.openSignedIn(ctx, q, SourceCompleteReset, grant{p: p, aud: a.aud, adm: adm, m: a.m, now: a.now})
+	if err != nil || s.devices == nil || res.Session == nil {
+		return res, err
+	}
+	if res.DeviceToken, res.DeviceExpiresAt, err = s.devices.Trust(ctx, q, p.ID, a.aud, a.m, a.now); err != nil {
+		return Result{}, err
+	}
+	if err := s.record(ctx, q, a.now, SourceCompleteReset, events.Event{PrincipalID: &p.ID, SessionID: &res.Session.ID, ScopeID: adm.ScopeID,
+		Audience: string(a.aud), Login: p.Login, Result: ResultDeviceTrusted, IP: a.m.IP, UserAgent: a.m.UserAgent}); err != nil {
+		return Result{}, err
+	}
+	return res, nil
 }
 
 // WHY: Admit runs before any write, so a refusal leaves the credential and the sessions as they were.

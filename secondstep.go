@@ -15,6 +15,8 @@ import (
 	"github.com/sylly-mika/authkit/internal/token"
 )
 
+var errNoDeviceGate = errors.New("authkit: Meta.TrustDevice needs the device module")
+
 // VerifySecondStep completes a sign-in that returned Result.SecondStep, with an authenticator code, an emailed code or a recovery code. A wrong code counts on the challenge and on the login's throttle; the refusal's writes must be committed.
 func (s *Service) VerifySecondStep(ctx context.Context, q db.Querier, aud Audience, token string, method FactorKind, code string, m Meta) (Result, error) {
 	q = s.names.Q(q)
@@ -23,6 +25,9 @@ func (s *Service) VerifySecondStep(ctx context.Context, q db.Querier, aud Audien
 	}
 	if s.verifier == nil {
 		return Result{Refusal: ErrSecondFactorsOff}, nil
+	}
+	if m.TrustDevice && s.devices == nil {
+		return Result{}, errNoDeviceGate
 	}
 	m = m.clean()
 	now := s.now()
@@ -53,10 +58,18 @@ func (s *Service) VerifySecondStep(ctx context.Context, q db.Querier, aud Audien
 		}
 		return Result{Refusal: ErrLocked{RetryAfter: until.Sub(now)}}, nil
 	}
+	newDevice := ch.Reason == string(ReasonNewDevice)
+	if newDevice && method != FactorEmail {
+		return s.failSecondStep(ctx, q, ch, aud, now, ev, maxTries)
+	}
 	if method != FactorTOTP && method != FactorEmail && method != FactorRecovery {
 		return s.failSecondStep(ctx, q, ch, aud, now, ev, maxTries)
 	}
-	adm, refusal, err := s.admit(ctx, q, Proposal{Principal: p, Audience: aud, SecondFactor: method, Source: SourceSecondStep})
+	kind := method
+	if newDevice {
+		kind = FactorKind(ch.FirstFactor)
+	}
+	adm, refusal, err := s.admit(ctx, q, Proposal{Principal: p, Audience: aud, SecondFactor: kind, Source: SourceSecondStep})
 	if err != nil {
 		return Result{}, err
 	}
@@ -67,7 +80,15 @@ func (s *Service) VerifySecondStep(ctx context.Context, q db.Querier, aud Audien
 		}
 		return Result{Refusal: refusal.Err}, nil
 	}
-	ok, err = s.verifier.Verify(ctx, q, p.ID, method, code)
+	if newDevice {
+		dv, isDV := s.verifier.(DeviceCodeVerifier)
+		if !isDV {
+			return Result{Refusal: ErrSecondFactorsOff}, nil
+		}
+		ok, err = dv.VerifyDeviceCode(ctx, q, p.ID, code)
+	} else {
+		ok, err = s.verifier.Verify(ctx, q, p.ID, method, code)
+	}
 	if err != nil {
 		return Result{}, err
 	}
@@ -80,7 +101,7 @@ func (s *Service) VerifySecondStep(ctx context.Context, q db.Querier, aud Audien
 	if err := throttle.Clear(ctx, q, ch.ThrottleKey, string(aud)); err != nil {
 		return Result{}, err
 	}
-	res, err := s.openSignedIn(ctx, q, SourceSecondStep, grant{p: p, aud: aud, adm: adm, m: m, now: now, factor: method})
+	res, err := s.openSignedIn(ctx, q, SourceSecondStep, grant{p: p, aud: aud, adm: adm, m: m, now: now, factor: kind})
 	if err != nil {
 		return Result{}, err
 	}
@@ -90,6 +111,30 @@ func (s *Service) VerifySecondStep(ctx context.Context, q db.Querier, aud Audien
 			return Result{}, err
 		}
 		res.RecoveryCodesLeft = &left
+	}
+	var trusted bool
+	asked := !newDevice && ch.Origin == "login" && s.devices != nil && s.devices.Asks(aud, FactorPassword)
+	if asked {
+		if trusted, err = s.devices.Seen(ctx, q, p.ID, aud, m.DeviceToken, now); err != nil {
+			return Result{}, err
+		}
+	}
+	res.DeviceTrusted = trusted
+	ev.SessionID, ev.ScopeID = &res.Session.ID, adm.ScopeID
+	if newDevice || (asked && !trusted) {
+		ev.Result = ResultDeviceConfirmed
+		if err := s.record(ctx, q, now, SourceSecondStep, ev); err != nil {
+			return Result{}, err
+		}
+	}
+	if m.TrustDevice || (ch.Origin == "reset" && s.devices != nil) {
+		if res.DeviceToken, res.DeviceExpiresAt, err = s.devices.Trust(ctx, q, p.ID, aud, m, now); err != nil {
+			return Result{}, err
+		}
+		ev.Result = ResultDeviceTrusted
+		if err := s.record(ctx, q, now, SourceSecondStep, ev); err != nil {
+			return Result{}, err
+		}
 	}
 	return res, nil
 }
@@ -102,6 +147,9 @@ func (s *Service) failSecondStep(ctx context.Context, q db.Querier, ch factor.Ch
 		return Result{}, err
 	}
 	ev.Result = ResultBadCode
+	if ch.Reason == string(ReasonNewDevice) {
+		ev.Result = ResultDeviceConfirmFailed
+	}
 	if err := s.record(ctx, q, now, SourceSecondStep, ev); err != nil {
 		return Result{}, err
 	}
@@ -135,9 +183,9 @@ func (s *Service) secondFactorMethods(ctx context.Context, q db.Querier, id uuid
 	return methods, nil
 }
 
-func (s *Service) issueSecondStep(ctx context.Context, q db.Querier, source string, p Principal, aud Audience, origin, throttleKey string, methods []FactorKind, scope *uuid.UUID, m Meta, now time.Time) (Result, error) {
+func (s *Service) issueSecondStep(ctx context.Context, q db.Querier, source string, p Principal, aud Audience, origin string, reason StepReason, first FactorKind, throttleKey string, methods []FactorKind, scope *uuid.UUID, m Meta, now time.Time) (Result, error) {
 	ttl, _ := s.verifier.ChallengeRules()
-	raw, exp, err := factor.CreateChallenge(ctx, q, s.cfg.Rand, p.ID, string(aud), origin, throttleKey, now, ttl)
+	raw, exp, err := factor.CreateChallenge(ctx, q, s.cfg.Rand, p.ID, string(aud), origin, string(reason), string(first), throttleKey, now, ttl)
 	if err != nil {
 		return Result{}, err
 	}
@@ -145,7 +193,7 @@ func (s *Service) issueSecondStep(ctx context.Context, q db.Querier, source stri
 	if err := s.record(ctx, q, now, source, ev); err != nil {
 		return Result{}, err
 	}
-	return Result{Principal: p, SecondStep: &SecondStep{Token: raw, ExpiresAt: exp, Methods: methods}}, nil
+	return Result{Principal: p, SecondStep: &SecondStep{Token: raw, ExpiresAt: exp, Methods: methods, Reason: reason}}, nil
 }
 
 // SendSecondStepEmail issues an emailed sign-in code for a live second-step challenge. The code is minted later by MintEmailCode and never returned here. Needs a transaction.
@@ -161,10 +209,10 @@ func (s *Service) SendSecondStepEmail(ctx context.Context, q db.Querier, aud Aud
 	now := s.now()
 	_, maxTries := s.verifier.ChallengeRules()
 	var principalID uuid.UUID
-	var throttleKey string
-	err := q.QueryRow(ctx, `SELECT principal_id, throttle_key FROM auth_second_step_challenges
+	var throttleKey, reason string
+	err := q.QueryRow(ctx, `SELECT principal_id, throttle_key, reason FROM auth_second_step_challenges
 		WHERE challenge_hash = $1 AND audience = $2 AND used_at IS NULL AND expires_at > $3 AND tries < $4`,
-		token.Hash(raw), string(aud), now, maxTries).Scan(&principalID, &throttleKey)
+		token.Hash(raw), string(aud), now, maxTries).Scan(&principalID, &throttleKey, &reason)
 	if errors.Is(err, db.ErrNoRows) {
 		return Result{Refusal: ErrChallengeEnded}, nil
 	}
@@ -178,12 +226,15 @@ func (s *Service) SendSecondStepEmail(ctx context.Context, q db.Querier, aud Aud
 	if locked {
 		return Result{Refusal: ErrLocked{RetryAfter: until.Sub(now)}}, nil
 	}
-	confirmed, err := factor.ConfirmedKinds(ctx, q, principalID)
-	if err != nil {
-		return Result{}, err
-	}
-	if !slices.Contains(confirmed, string(FactorEmail)) {
-		return Result{Refusal: ErrFactorNotFound}, nil
+	newDevice := reason == string(ReasonNewDevice)
+	if !newDevice {
+		confirmed, err := factor.ConfirmedKinds(ctx, q, principalID)
+		if err != nil {
+			return Result{}, err
+		}
+		if !slices.Contains(confirmed, string(FactorEmail)) {
+			return Result{Refusal: ErrFactorNotFound}, nil
+		}
 	}
 	req, retryAfter, err := s.verifier.SendCode(ctx, q, principalID)
 	if err != nil {
@@ -195,6 +246,12 @@ func (s *Service) SendSecondStepEmail(ctx context.Context, q db.Querier, aud Aud
 	p, err := s.principals.ByID(ctx, q, principalID, aud)
 	if err != nil {
 		return Result{}, err
+	}
+	if newDevice {
+		if err := s.record(ctx, q, now, SourceSecondStep, events.Event{PrincipalID: &p.ID, Audience: string(aud), Login: p.Login,
+			Result: ResultDeviceConfirmSent, IP: m.IP, UserAgent: m.UserAgent}); err != nil {
+			return Result{}, err
+		}
 	}
 	return Result{Principal: p, EmailCode: &req}, nil
 }
