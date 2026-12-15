@@ -133,7 +133,10 @@ func TestChangelogNamesTheV081API(t *testing.T) {
 
 func TestChangelogNamesTheV0100API(t *testing.T) {
 	sec := changelogSection(t, "v0.10.0")
-	names := []string{"DeviceToken", "DeviceExpiresAt", "ResultDeviceTrusted", "ResultDeviceForgotten", "SourceDevice", "0008_devices"}
+	names := []string{"DeviceToken", "DeviceExpiresAt", "ResultDeviceTrusted", "ResultDeviceForgotten", "SourceDevice", "0008_devices",
+		"PasskeyCounts", "TrustDevice", "DeviceTrusted", "Reason", "StepReason", "ReasonSecondFactor", "ReasonNewDevice",
+		"ResultDeviceConfirmSent", "ResultDeviceConfirmed", "ResultDeviceConfirmFailed", "DeviceGate", "SetDeviceGate",
+		"DeviceCodeVerifier", "VerifyDeviceCode"}
 	names = append(names, exportedNames(t, "device")...)
 	for _, n := range names {
 		if !regexp.MustCompile("[`.]" + regexp.QuoteMeta(n) + `\b`).MatchString(sec) {

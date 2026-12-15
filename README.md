@@ -601,7 +601,7 @@ Setting a factor up needs a sign-in within `Rules.Reauth`
 Sign-in with a second factor:
 
 1. `Login` (or `CompleteReset`) returns `Result.SecondStep` (`Token`,
-   `ExpiresAt`, `Methods`) and no session.
+   `ExpiresAt`, `Methods`, `Reason`) and no session.
 2. For the email method, `SendSecondStepEmail(ctx, q, aud, token, m)` returns
    `Result.EmailCode`.
 3. `VerifySecondStep(ctx, q, aud, token, method, code, m)` with method
@@ -914,6 +914,29 @@ person's browsers, one audience at a time; add `Device *device.Module` to
    `authkit.ErrSessionEnded` for an ended session and end no session (call
    `RevokeAllSessions` for that).
 
+Ask a new device for an emailed code by setting `On` for its audience
+(`secondfactor` must have a `Key`):
+
+4. `Login` and the passkey sign-in, given `m.DeviceToken` of a live device of
+   the person in that audience, open the session with `Result.DeviceTrusted`
+   set. Otherwise they open no session and return `Result.SecondStep` with
+   `Reason` `authkit.ReasonNewDevice` and `Methods` `[FactorEmail]`;
+   `SendSecondStepEmail` and `VerifySecondStep` finish it as for the email
+   factor, even when the person has none. `PasskeyCounts` lets a passkey
+   sign-in through without the code.
+5. A person with a second factor gets the usual step (`ReasonSecondFactor`); a
+   trusted device never skips it, and passing it confirms a new device.
+6. Set `m.TrustDevice` on `VerifySecondStep` to trust the device once the step
+   passes; the `Result` then carries `DeviceToken` and `DeviceExpiresAt`, as
+   `Trust` returns them.
+
+The log records `device_confirm_sent`, `device_confirm_failed` and
+`device_confirmed`; mail a "new sign-in to your account" notice from
+`Config.OnEvent` on `device_confirmed`. Invitations, registrations, password
+resets and OIDC sign-ins are not asked for the code. A password reset that
+signs in (session transport, or the second step it returns) trusts the device
+it happens on, with no code: set the cookie from its `Result.DeviceToken` too.
+
 ### Move users from another system
 
 Copy each user's password hash and open sessions into authkit's tables in one
@@ -1113,8 +1136,9 @@ own rules. A zero field takes its default. A negative `Session.AbsoluteTTL`,
 
 | Field | Default | Meaning |
 |---|---|---|
-| `On` | false | ask an untrusted device for an emailed code at sign-in; needs `secondfactor` |
+| `On` | false | ask an untrusted device for an emailed code at sign-in; needs `secondfactor` with a `Key` |
 | `TTL` | 30 days | how long a device stays trusted after `Trust` |
+| `PasskeyCounts` | false | a passkey sign-in counts as a trusted device |
 
 `authkit.New` refuses:
 
