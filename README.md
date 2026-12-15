@@ -470,8 +470,8 @@ revoked or expired), for a workspace switch.
 3. The link handler calls `kit.Password.CompleteReset(ctx, q, aud, raw, newPassword, m)`.
    It checks the password policy, spends the link, sets the password and
    revokes every session of the principal. It also deletes the principal's
-   passkeys (`Result.PasskeysRemoved`). With a second factor on, it returns
-   `Result.SecondStep` instead of a session.
+   passkeys (`Result.PasskeysRemoved`) and remembered devices. With a second
+   factor on, it returns `Result.SecondStep` instead of a session.
 
 `kit.OneTime()` is also available for your own one-time links (invitations).
 
@@ -505,7 +505,8 @@ revoked or expired), for a workspace switch.
   that principal's open session.
 - `RevokeAllSessions(ctx, q, principal, reason, m)` revokes every session of
   a principal; `reason` is one of the `authkit.Reason*` constants, such as
-  `authkit.ReasonAdmin`.
+  `authkit.ReasonAdmin`. It also forgets every remembered device of the
+  principal.
 
 ### Use the sign-in log
 
@@ -879,8 +880,9 @@ only after the new mailbox confirms a link.
    the job.
 3. Confirm page, one transaction: `ch, err := kit.EmailChange.Confirm(ctx, q,
    raw, m)`. It spends the link, calls `Rules.Change`, moves the login
-   throttle to the new address and ends the principal's other sessions (all
-   of them with `Rules.RevokeAll` or after `StartFor`). Refusals in
+   throttle to the new address, ends the principal's other sessions (all
+   of them with `Rules.RevokeAll` or after `StartFor`) and forgets every
+   remembered device of the principal. Refusals in
    `ch.Refusal`, commit them: `authkit.ErrTokenUnknown`,
    `authkit.ErrTokenGone`, `emailchange.ErrStale` (the login changed since
    `Start`) and `emailchange.ErrAddressHeld`. An error from `Change` is
@@ -937,6 +939,13 @@ resets and OIDC sign-ins are not asked for the code. A password reset that
 signs in (session transport, or the second step it returns) trusts the device
 it happens on, with no code: set the cookie from its `Result.DeviceToken` too.
 
+`RevokeAllSessions`, a `CompleteReset` that sets the password and a confirmed
+`EmailChange.Confirm` also forget every device of the person, in every
+audience, in the same transaction: the new-device code goes to the email
+address. Each logs `device_forgotten` once per audience, with its own source
+(`revoke_all`, `complete_reset` or `email_change`; `device` for `Forget` and
+`ForgetAll`). A refused reset or email change forgets nothing.
+
 ### Move users from another system
 
 Copy each user's password hash and open sessions into authkit's tables in one
@@ -984,6 +993,9 @@ rules, calls `core.Attach("<name>")` once and keeps the returned
   as a passkey sign-in does.
 - `Fresh`, `LockSession`, `RevokeAll`, `RevokeOthers` and `Reopen` act on
   sessions; `Record` writes to the sign-in log in your transaction.
+- `ForgetDevices` deletes every remembered device of a principal and logs
+  `device_forgotten` under your source; call it after you end the
+  principal's sessions.
 - Run every statement on `core.Q(q)`, so the module's SQL reaches the
   install's schema.
 

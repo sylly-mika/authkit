@@ -136,7 +136,7 @@ func TestChangelogNamesTheV0100API(t *testing.T) {
 	names := []string{"DeviceToken", "DeviceExpiresAt", "ResultDeviceTrusted", "ResultDeviceForgotten", "SourceDevice", "0008_devices",
 		"PasskeyCounts", "TrustDevice", "DeviceTrusted", "Reason", "StepReason", "ReasonSecondFactor", "ReasonNewDevice",
 		"ResultDeviceConfirmSent", "ResultDeviceConfirmed", "ResultDeviceConfirmFailed", "DeviceGate", "SetDeviceGate",
-		"DeviceCodeVerifier", "VerifyDeviceCode"}
+		"DeviceCodeVerifier", "VerifyDeviceCode", "ForgetDevices"}
 	names = append(names, exportedNames(t, "device")...)
 	for _, n := range names {
 		if !regexp.MustCompile("[`.]" + regexp.QuoteMeta(n) + `\b`).MatchString(sec) {
