@@ -131,6 +131,20 @@ func TestChangelogNamesTheV081API(t *testing.T) {
 	}
 }
 
+func TestChangelogNamesTheV0100API(t *testing.T) {
+	sec := changelogSection(t, "v0.10.0")
+	names := []string{"DeviceToken", "DeviceExpiresAt", "ResultDeviceTrusted", "ResultDeviceForgotten", "SourceDevice", "0008_devices",
+		"PasskeyCounts", "TrustDevice", "DeviceTrusted", "Reason", "StepReason", "ReasonSecondFactor", "ReasonNewDevice",
+		"ResultDeviceConfirmSent", "ResultDeviceConfirmed", "ResultDeviceConfirmFailed", "DeviceGate", "SetDeviceGate",
+		"DeviceCodeVerifier", "VerifyDeviceCode", "ForgetDevices"}
+	names = append(names, exportedNames(t, "device")...)
+	for _, n := range names {
+		if !regexp.MustCompile("[`.]" + regexp.QuoteMeta(n) + `\b`).MatchString(sec) {
+			t.Errorf("the v0.10.0 changelog does not name %s", n)
+		}
+	}
+}
+
 func TestPackageDocs(t *testing.T) {
 	for _, c := range []struct {
 		dir, file, pkg string
@@ -139,6 +153,7 @@ func TestPackageDocs(t *testing.T) {
 		{".", "authkit.go", "authkit", []string{"ASVS 7.2.4", "ASVS 7.1.1", "is not rotated"}},
 		{"invite", "doc.go", "invite", []string{"ErrSignInToAccept"}},
 		{"emailchange", "doc.go", "emailchange", []string{"Rules.Change"}},
+		{"device", "doc.go", "device", []string{"Only its hash is stored", "does not end its sessions"}},
 	} {
 		t.Run(c.pkg, func(t *testing.T) {
 			paths, err := filepath.Glob(filepath.Join(c.dir, "*.go"))

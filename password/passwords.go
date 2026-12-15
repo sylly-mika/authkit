@@ -77,6 +77,9 @@ func (s *Module) ChangePassword(ctx context.Context, q db.Querier, c *authkit.Cl
 			if err := s.core.RevokeAll(ctx, q, p.ID, authkit.ReasonPasswordChanged, now); err != nil {
 				return err
 			}
+			if err := s.core.ForgetDevices(ctx, q, p.ID, authkit.SourceChangePassword, m, now); err != nil {
+				return err
+			}
 			return s.record(ctx, q, now, authkit.SourceChangePassword, s.changeEvent(p, sess, m))
 		})
 	}

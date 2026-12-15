@@ -29,6 +29,7 @@ func TestModuleDeps(t *testing.T) {
 		{"register", modulePath + "/register", heavy, "golang.org/x/crypto/argon2"},
 		{"invite", modulePath + "/invite", append(slices.Clone(heavy), modulePath+"/oidc"), "golang.org/x/crypto/argon2"},
 		{"emailchange", modulePath + "/emailchange", heavy, modulePath + "/onetime"},
+		{"device", modulePath + "/device", []string{"github.com/go-webauthn/", "github.com/coreos/go-oidc", "go-jose"}, modulePath + "/secondfactor"},
 		{"authkittest", modulePath + "/authkittest", []string{"github.com/coreos/go-oidc", "go-jose"}, "github.com/lib/pq"},
 	}
 	for _, tc := range cases {

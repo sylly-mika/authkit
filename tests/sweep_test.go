@@ -21,7 +21,9 @@ import (
 	"github.com/sylly-mika/authkit"
 	"github.com/sylly-mika/authkit/db"
 	"github.com/sylly-mika/authkit/db/sqldb"
+	"github.com/sylly-mika/authkit/device"
 	"github.com/sylly-mika/authkit/emailchange"
+	"github.com/sylly-mika/authkit/internal/kittest"
 	"github.com/sylly-mika/authkit/invite"
 	"github.com/sylly-mika/authkit/oidc"
 	"github.com/sylly-mika/authkit/onetime"
@@ -52,12 +54,12 @@ func (c counted) QueryRow(ctx context.Context, query string, args ...any) db.Row
 }
 
 var (
-	sweptReads = []string{"Authenticate", "RequireRecent", "CheckSchema", "ListSessions", "ListSessionsOf", "ListEvents", "Passkeys.ListPasskeys", "Password.HasCredential", "Factors.SecondFactorStatus", "OneTime.CreatedSince", "OneTime.Peek", "OIDC.Ticket", "OIDC.TicketEmail", "OIDC.Identities", "Invite.List", "Invite.Open", "EmailChange.Pending"}
+	sweptReads = []string{"Authenticate", "RequireRecent", "CheckSchema", "ListSessions", "ListSessionsOf", "ListEvents", "Passkeys.ListPasskeys", "Password.HasCredential", "Factors.SecondFactorStatus", "OneTime.CreatedSince", "OneTime.Peek", "OIDC.Ticket", "OIDC.TicketEmail", "OIDC.Identities", "Invite.List", "Invite.Open", "EmailChange.Pending", "Device.List"}
 	sweptPure  = []string{"Codec", "OneTime", "Password.ResetFloor", "Password.CheckPassword", "Password.AcquireHashSlot", "Password.Hash", "Attach", "OIDC.Providers", "Register.Floor"}
 )
 
 func TestWriteMethodsRefuseABareConnection(t *testing.T) {
-	w := newWorld(t)
+	w := newWorld(t, func(r *kittest.Rules) { r.Device = &device.Rules{} })
 	w.withOIDC(true)
 	w.withRegister(false)
 	w.withInvite(false)
@@ -221,6 +223,18 @@ func TestWriteMethodsRefuseABareConnection(t *testing.T) {
 			return err
 		},
 		"EmailChange.Cancel": func() error { return w.Svc.EmailChange.Cancel(ctx, q, p) },
+		"Device.Trust": func() error {
+			_, err := w.Svc.Device.Trust(ctx, q, c, authkit.Meta{})
+			return err
+		},
+		"Device.Forget": func() error {
+			_, err := w.Svc.Device.Forget(ctx, q, c, uuid.New(), authkit.Meta{})
+			return err
+		},
+		"Device.ForgetAll": func() error {
+			_, err := w.Svc.Device.ForgetAll(ctx, q, c, authkit.Meta{})
+			return err
+		},
 	}
 	for name, call := range calls {
 		n = 0
@@ -231,7 +245,7 @@ func TestWriteMethodsRefuseABareConnection(t *testing.T) {
 			t.Errorf("%s ran %d statements on a bare connection before refusing it", name, n)
 		}
 	}
-	for prefix, typ := range map[string]reflect.Type{"": reflect.TypeFor[*authkit.Service](), "OneTime.": reflect.TypeFor[*onetime.Store](), "Password.": reflect.TypeFor[*password.Module](), "Passkeys.": reflect.TypeFor[*passkey.Module](), "Factors.": reflect.TypeFor[*secondfactor.Module](), "OIDC.": reflect.TypeFor[*oidc.Module](), "Register.": reflect.TypeFor[*register.Module](), "Invite.": reflect.TypeFor[*invite.Module](), "EmailChange.": reflect.TypeFor[*emailchange.Module]()} {
+	for prefix, typ := range map[string]reflect.Type{"": reflect.TypeFor[*authkit.Service](), "OneTime.": reflect.TypeFor[*onetime.Store](), "Password.": reflect.TypeFor[*password.Module](), "Passkeys.": reflect.TypeFor[*passkey.Module](), "Factors.": reflect.TypeFor[*secondfactor.Module](), "OIDC.": reflect.TypeFor[*oidc.Module](), "Register.": reflect.TypeFor[*register.Module](), "Invite.": reflect.TypeFor[*invite.Module](), "EmailChange.": reflect.TypeFor[*emailchange.Module](), "Device.": reflect.TypeFor[*device.Module]()} {
 		for i := range typ.NumMethod() {
 			name := prefix + typ.Method(i).Name
 			if _, swept := calls[name]; !swept && !slices.Contains(sweptReads, name) && !slices.Contains(sweptPure, name) {
@@ -242,7 +256,7 @@ func TestWriteMethodsRefuseABareConnection(t *testing.T) {
 }
 
 func TestReadMethodsAcceptABarePinnedConnection(t *testing.T) {
-	w := newWorld(t, withPasskeys, withSecondFactors)
+	w := newWorld(t, withPasskeys, withSecondFactors, func(r *kittest.Rules) { r.Device = &device.Rules{} })
 	id := w.User("ada@example.invalid", "the right password")
 	res := w.SignIn("ada@example.invalid", "the right password")
 	pk := w.addStoredPasskey(id, "Laptop", false)
@@ -276,6 +290,9 @@ func TestReadMethodsAcceptABarePinnedConnection(t *testing.T) {
 	}
 	if status, err := w.Svc.Factors.SecondFactorStatus(w.Ctx, q, c); err != nil || status != (authkit.FactorStatus{TOTP: true, RecoveryCodesLeft: 2}) {
 		t.Errorf("SecondFactorStatus = %+v, %v, want the TOTP factor on with 2 recovery codes", status, err)
+	}
+	if _, err := w.Svc.Device.List(w.Ctx, q, c, ""); err != nil {
+		t.Errorf("Device.List = %v", err)
 	}
 }
 

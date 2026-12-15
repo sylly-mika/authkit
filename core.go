@@ -71,6 +71,13 @@ func (c *Core) RevokeOthers(ctx context.Context, q db.Querier, principal, keep u
 	return session.RevokeOthers(ctx, q, principal, keep, reason, now)
 }
 
+// ForgetDevices deletes every remembered device of principal, in every audience, and logs device_forgotten under src once for each audience it emptied.
+// Call it after ending the principal's sessions: device Trust and Forget lock a session, then a device.
+func (c *Core) ForgetDevices(ctx context.Context, q db.Querier, principal uuid.UUID, src string, m Meta, now time.Time) error {
+	q = c.Q(q)
+	return c.s.forgetDevices(ctx, q, principal, src, m, now)
+}
+
 // ResetCredentials deletes every passkey and linked OIDC identity of p and clears its login throttle under aud, and returns how many passkeys it deleted.
 func (c *Core) ResetCredentials(ctx context.Context, q db.Querier, p Principal, aud Audience) (passkeys int, err error) {
 	q = c.Q(q)

@@ -162,4 +162,13 @@ CREATE POLICY auth_email_changes_auth ON auth_email_changes FOR ALL
     USING (NULLIF(current_setting('app.workspace_id', true), '')::uuid IS NULL)
     WITH CHECK (NULLIF(current_setting('app.workspace_id', true), '')::uuid IS NULL);
 
+ALTER TABLE auth_devices ENABLE ROW LEVEL SECURITY;
+ALTER TABLE auth_devices FORCE  ROW LEVEL SECURITY;
+CREATE POLICY auth_devices_auth ON auth_devices FOR ALL
+    USING (NULLIF(current_setting('app.workspace_id', true), '')::uuid IS NULL)
+    WITH CHECK (NULLIF(current_setting('app.workspace_id', true), '')::uuid IS NULL);
+CREATE POLICY auth_devices_self ON auth_devices FOR ALL
+    USING (principal_id = NULLIF(current_setting('app.user_id', true), '')::uuid)
+    WITH CHECK (principal_id = NULLIF(current_setting('app.user_id', true), '')::uuid);
+
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO authkit_app;

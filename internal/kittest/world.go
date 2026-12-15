@@ -18,6 +18,7 @@ import (
 	"github.com/sylly-mika/authkit"
 	"github.com/sylly-mika/authkit/authkittest"
 	"github.com/sylly-mika/authkit/db"
+	"github.com/sylly-mika/authkit/device"
 	"github.com/sylly-mika/authkit/emailchange"
 	"github.com/sylly-mika/authkit/internal/nsql"
 	"github.com/sylly-mika/authkit/invite"
@@ -42,9 +43,10 @@ type Rules struct {
 	Register    register.Rules
 	Invite      *invite.Rules
 	EmailChange *emailchange.Rules
+	Device      *device.Rules
 }
 
-// Kit is the Service under test and its modules; OIDC, Register, Invite and EmailChange are nil unless their rules are set.
+// Kit is the Service under test and its modules; OIDC, Register, Invite, EmailChange and Device are nil unless their rules are set.
 type Kit struct {
 	*authkit.Service
 	Password    *password.Module
@@ -54,6 +56,7 @@ type Kit struct {
 	Register    *register.Module
 	Invite      *invite.Module
 	EmailChange *emailchange.Module
+	Device      *device.Module
 }
 
 // World is one test's Kit and the fixtures it runs over.
@@ -175,6 +178,11 @@ func newKit(r Rules, p authkit.Principals, factors bool) (*Kit, error) {
 	}
 	if r.EmailChange != nil {
 		if kit.EmailChange, err = emailchange.New(svc, *r.EmailChange); err != nil {
+			return nil, err
+		}
+	}
+	if r.Device != nil {
+		if kit.Device, err = device.New(svc, kit.Factors, *r.Device); err != nil {
 			return nil, err
 		}
 	}

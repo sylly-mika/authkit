@@ -18,7 +18,7 @@ import (
 
 const kitSchema = "kit_ns"
 
-var authTables = []string{"auth_schema", "auth_credentials", "auth_sessions", "auth_tokens", "auth_events", "auth_throttle", "auth_passkeys", "auth_passkey_ceremonies", "auth_second_factors", "auth_recovery_codes", "auth_second_step_challenges", "auth_email_codes", "auth_ceremonies", "auth_identities", "auth_registrations", "auth_mail_counts", "auth_invites", "auth_email_changes"}
+var authTables = []string{"auth_schema", "auth_credentials", "auth_sessions", "auth_tokens", "auth_events", "auth_throttle", "auth_passkeys", "auth_passkey_ceremonies", "auth_second_factors", "auth_recovery_codes", "auth_second_step_challenges", "auth_email_codes", "auth_ceremonies", "auth_identities", "auth_registrations", "auth_mail_counts", "auth_invites", "auth_email_changes", "auth_devices"}
 
 func TestTheAppRoleIsANonOwnerThatCannotBypassRLS(t *testing.T) {
 	d := authkittest.NewDB(t)
@@ -70,8 +70,8 @@ SELECT f.conrelid::regclass::text, f.conname
 func TestEveryForeignKeyHasALeadingIndex(t *testing.T) {
 	d := authkittest.NewDB(t)
 	var fks int
-	if err := d.Owner.QueryRow(`SELECT count(*) FROM pg_constraint WHERE contype = 'f' AND conrelid::regclass::text LIKE 'auth\_%'`).Scan(&fks); err != nil || fks != 17 {
-		t.Fatalf("authkit declares %d foreign keys (%v), want 17:the check below would pass vacuously", fks, err)
+	if err := d.Owner.QueryRow(`SELECT count(*) FROM pg_constraint WHERE contype = 'f' AND conrelid::regclass::text LIKE 'auth\_%'`).Scan(&fks); err != nil || fks != 18 {
+		t.Fatalf("authkit declares %d foreign keys (%v), want 18:the check below would pass vacuously", fks, err)
 	}
 	rows, err := d.Owner.Query(fkIndexCheck)
 	if err != nil {
@@ -100,6 +100,7 @@ func TestTokenHashesAreIndexedForEqualityLookups(t *testing.T) {
 		{"auth_passkeys", "credential_id", true},
 		{"auth_second_step_challenges", "challenge_hash", true},
 		{"auth_ceremonies", "state_hash", true},
+		{"auth_devices", "token_hash", true},
 	} {
 		var found bool
 		if err := d.Owner.QueryRow(`
@@ -626,6 +627,8 @@ func TestSecondFactorTablesHoldNoPlaintextColumn(t *testing.T) {
 		"auth_second_step_challenges.created_at timestamp with time zone NO",
 		"auth_second_step_challenges.expires_at timestamp with time zone NO",
 		"auth_second_step_challenges.used_at timestamp with time zone YES",
+		"auth_second_step_challenges.reason text NO 'second_factor'::text",
+		"auth_second_step_challenges.first_factor text NO ''::text",
 		"auth_sessions.second_factor text NO ''::text",
 	}
 	if !slices.Equal(got, want) {
@@ -1137,6 +1140,44 @@ func TestTheDownMigration0007RestoresVersion6(t *testing.T) {
 			wantOK(t, "email_changed after the 0007 up", exec(d, d.SQL(revokeSessionSQL), s, "email_changed"))
 			wantOK(t, "oidc reverify after the 0007 up", exec(d, d.SQL(insertOIDCCeremonySQL), uuid.New(), "reverify", hash32(), hash32(), hash32(), a))
 		})
+	}
+}
+
+func TestTheDownMigration0008RestoresVersion7(t *testing.T) {
+	d := authkittest.NewDB(t)
+	m8 := migrationByID(t, 8)
+	render := func(sql string) string {
+		out, err := migrations.Render(sql, "users")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	devicesGone := func() bool {
+		var g bool
+		if err := d.Row(t, `SELECT to_regclass('auth_devices') IS NULL`).Scan(&g); err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	d.Exec(t, render(m8.Down))
+	if !devicesGone() {
+		t.Error("auth_devices survives the 0008 down")
+	}
+	for _, col := range []string{"reason", "first_factor"} {
+		if n := count(t, d, `SELECT count(*) FROM information_schema.columns WHERE table_name = 'auth_second_step_challenges' AND column_name = $1`, col); n != 0 {
+			t.Errorf("auth_second_step_challenges.%s survives the 0008 down", col)
+		}
+	}
+	if n := count(t, d, `SELECT version FROM auth_schema`); n != 7 {
+		t.Errorf("schema version after the 0008 down = %d, want 7", n)
+	}
+	d.Exec(t, render(m8.Up))
+	if devicesGone() {
+		t.Error("auth_devices is absent after the 0008 up")
+	}
+	if n := count(t, d, `SELECT version FROM auth_schema`); n != 8 {
+		t.Errorf("schema version after the 0008 up = %d, want 8", n)
 	}
 }
 

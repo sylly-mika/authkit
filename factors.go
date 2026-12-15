@@ -33,11 +33,21 @@ type TOTPSetup struct {
 	ExpiresAt time.Time
 }
 
-// SecondStep is a password sign-in that needs a second factor: the challenge token, its end, and the methods the principal may use.
+// StepReason is why a sign-in returned a SecondStep.
+type StepReason string
+
+// The step reasons: the principal's own second factor, or a sign-in from a device the audience does not trust yet (FactorEmail only).
+const (
+	ReasonSecondFactor StepReason = "second_factor"
+	ReasonNewDevice    StepReason = "new_device"
+)
+
+// SecondStep is a sign-in that needs a second step: the challenge token, its end, the methods the principal may use, and why it is asked.
 type SecondStep struct {
 	Token     string
 	ExpiresAt time.Time
 	Methods   []FactorKind
+	Reason    StepReason
 }
 
 // EmailCodeRequest names an emailed code to send; the app passes ID to MintEmailCode when it sends the mail.

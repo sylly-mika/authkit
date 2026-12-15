@@ -251,11 +251,12 @@ on `kit.Password`, `kit.Passkeys` and `kit.Factors`. A module given empty
 rules is attached but off: `passkey` without `RPID` answers
 `ErrPasskeysOff`; `secondfactor` without `Key` answers `ErrSecondFactorsOff`,
 and so does a sign-in by a principal with a confirmed factor. Leaving
-`secondfactor` out has the same effect. `oidc`, `register`, `invite` and
-`emailchange` attach the same way; add `OIDC *oidc.Module`,
-`Register *register.Module`, `Invite *invite.Module` and
-`EmailChange *emailchange.Module` to `Kit` (see "Add Google and Apple
-sign-in", "Add registration", "Invite people" and "Change a sign-in email").
+`secondfactor` out has the same effect. `oidc`, `register`, `invite`,
+`emailchange` and `device` attach the same way; add `OIDC *oidc.Module`,
+`Register *register.Module`, `Invite *invite.Module`,
+`EmailChange *emailchange.Module` and `Device *device.Module` to `Kit` (see
+"Add Google and Apple sign-in", "Add registration", "Invite people", "Change a
+sign-in email" and "Remember devices").
 
 ### Add the database tables
 
@@ -286,7 +287,8 @@ The migrations create these tables: `auth_schema`, `auth_credentials`,
 `auth_sessions`, `auth_tokens`, `auth_events`, `auth_throttle`,
 `auth_passkeys`, `auth_passkey_ceremonies`, `auth_second_factors`,
 `auth_recovery_codes`, `auth_second_step_challenges`, `auth_email_codes`,
-`auth_ceremonies`, `auth_identities`, `auth_registrations`, `auth_mail_counts`.
+`auth_ceremonies`, `auth_identities`, `auth_registrations`, `auth_mail_counts`,
+`auth_invites`, `auth_email_changes`, `auth_devices`.
 
 Your app must:
 
@@ -468,8 +470,8 @@ revoked or expired), for a workspace switch.
 3. The link handler calls `kit.Password.CompleteReset(ctx, q, aud, raw, newPassword, m)`.
    It checks the password policy, spends the link, sets the password and
    revokes every session of the principal. It also deletes the principal's
-   passkeys (`Result.PasskeysRemoved`). With a second factor on, it returns
-   `Result.SecondStep` instead of a session.
+   passkeys (`Result.PasskeysRemoved`) and remembered devices. With a second
+   factor on, it returns `Result.SecondStep` instead of a session.
 
 `kit.OneTime()` is also available for your own one-time links (invitations).
 
@@ -478,7 +480,8 @@ revoked or expired), for a workspace switch.
 - `kit.Password.ChangePassword(ctx, q, claims, current, next, m)` replaces the caller's
   password. `RevokeOnPasswordChange` decides the caller's own session:
   `RevokeOthers` (default) keeps it, `RevokeAll` replaces it with a new one in
-  `Result.Tokens` or `Result.SessionToken`. Passkeys are kept.
+  `Result.Tokens` or `Result.SessionToken`, and forgets every remembered device
+  of the principal, the one the change was made on included. Passkeys are kept.
 - `kit.Password.SetPassword(ctx, q, p, aud, pw, m)` sets a password inside your own
   flow: a principal's first one (`password_set`) or a replacement (`password_reset`),
   such as an admin's reset. It revokes nothing; call `RevokeAllSessions` after it to
@@ -503,7 +506,8 @@ revoked or expired), for a workspace switch.
   that principal's open session.
 - `RevokeAllSessions(ctx, q, principal, reason, m)` revokes every session of
   a principal; `reason` is one of the `authkit.Reason*` constants, such as
-  `authkit.ReasonAdmin`.
+  `authkit.ReasonAdmin`. It also forgets every remembered device of the
+  principal.
 
 ### Use the sign-in log
 
@@ -527,8 +531,8 @@ expiry, OIDC ceremonies and sign-up tickets an hour after they expire or are
 used, registrations past their expiry, mail counts 48 hours after their window
 began, invites `InviteRetention` (30 days by default; none when it is
 negative) after they expired, were accepted or were revoked, email changes
-past their expiry, and events older than `EventRetention` (none when it is
-negative).
+past their expiry, devices past their expiry, and events older than
+`EventRetention` (none when it is negative).
 
 ### Add passkeys
 
@@ -599,7 +603,7 @@ Setting a factor up needs a sign-in within `Rules.Reauth`
 Sign-in with a second factor:
 
 1. `Login` (or `CompleteReset`) returns `Result.SecondStep` (`Token`,
-   `ExpiresAt`, `Methods`) and no session.
+   `ExpiresAt`, `Methods`, `Reason`) and no session.
 2. For the email method, `SendSecondStepEmail(ctx, q, aud, token, m)` returns
    `Result.EmailCode`.
 3. `VerifySecondStep(ctx, q, aud, token, method, code, m)` with method
@@ -806,11 +810,12 @@ the same transaction.
 
 `f, err := kit.Forget(ctx, q, p)` deletes every authkit row of `p` in every
 audience: sessions, password, passkeys, second factors, OIDC identities, reset
-links, invites to its address, its pending registration and email change, and
-its throttle counters. Its sign-in log rows are unlinked (no principal, no
-session) and kept until `Config.EventRetention` has passed (90 days by
-default), then `Prune` removes them. With a negative `EventRetention`, which
-otherwise keeps the log forever, `Forget` deletes the person's rows at once.
+links, invites to its address, its pending registration and email change, its
+remembered devices and its throttle counters. Its sign-in log rows are
+unlinked (no principal, no session) and kept until `Config.EventRetention` has
+passed (90 days by default), then `Prune` removes them. With a negative
+`EventRetention`, which otherwise keeps the log forever, `Forget` deletes the
+person's rows at once.
 
 Run it in one transaction:
 
@@ -876,8 +881,9 @@ only after the new mailbox confirms a link.
    the job.
 3. Confirm page, one transaction: `ch, err := kit.EmailChange.Confirm(ctx, q,
    raw, m)`. It spends the link, calls `Rules.Change`, moves the login
-   throttle to the new address and ends the principal's other sessions (all
-   of them with `Rules.RevokeAll` or after `StartFor`). Refusals in
+   throttle to the new address, ends the principal's other sessions (all
+   of them with `Rules.RevokeAll` or after `StartFor`) and forgets every
+   remembered device of the principal. Refusals in
    `ch.Refusal`, commit them: `authkit.ErrTokenUnknown`,
    `authkit.ErrTokenGone`, `emailchange.ErrStale` (the login changed since
    `Start`) and `emailchange.ErrAddressHeld`. An error from `Change` is
@@ -890,6 +896,57 @@ only after the new mailbox confirms a link.
 `Pending(ctx, q, p)` reads the pending change (nil when none) and
 `Cancel(ctx, q, p)` drops it. OIDC identities stay linked by subject; passkey
 and TOTP labels keep the old login.
+
+### Remember devices
+
+`device.New(core, kit.Factors, device.Rules{Audiences: …})` remembers a
+person's browsers, one audience at a time; add `Device *device.Module` to
+`Kit`.
+
+1. Right after a sign-in, one transaction: `res, err :=
+   kit.Device.Trust(ctx, q, claims, m)`; `authkit.ErrReauthRequired` when the
+   sign-in is older than `Config.Recent`. Set `res.DeviceToken` as a
+   long-lived HttpOnly, Secure cookie expiring at `res.DeviceExpiresAt`, pass
+   it back as `m.DeviceToken` on every call that takes a `Meta`, and `Trust`
+   then replaces that device.
+2. `kit.Device.List(ctx, q, claims, cookie)` lists the live devices of the
+   session's audience, newest first; `Current` marks the one whose token you
+   passed.
+3. `Forget(ctx, q, claims, id, m)` deletes one (`device.ErrDeviceUnknown`),
+   `ForgetAll(ctx, q, claims, m)` all of the audience; both answer
+   `authkit.ErrSessionEnded` for an ended session and end no session (call
+   `RevokeAllSessions` for that).
+
+Ask a new device for an emailed code by setting `On` for its audience
+(`secondfactor` must have a `Key`):
+
+4. `Login` and the passkey sign-in, given `m.DeviceToken` of a live device of
+   the person in that audience, open the session with `Result.DeviceTrusted`
+   set. Otherwise they open no session and return `Result.SecondStep` with
+   `Reason` `authkit.ReasonNewDevice` and `Methods` `[FactorEmail]`;
+   `SendSecondStepEmail` and `VerifySecondStep` finish it as for the email
+   factor, even when the person has none. `PasskeyCounts` lets a passkey
+   sign-in through without the code.
+5. A person with a second factor gets the usual step (`ReasonSecondFactor`); a
+   trusted device never skips it, and passing it confirms a new device.
+6. Set `m.TrustDevice` on `VerifySecondStep` to trust the device once the step
+   passes; the `Result` then carries `DeviceToken` and `DeviceExpiresAt`, as
+   `Trust` returns them.
+
+The log records `device_confirm_sent`, `device_confirm_failed` and
+`device_confirmed`; mail a "new sign-in to your account" notice from
+`Config.OnEvent` on `device_confirmed`. Invitations, registrations, password
+resets and OIDC sign-ins are not asked for the code. A password reset that
+signs in (session transport, or the second step it returns) trusts the device
+it happens on, with no code: set the cookie from its `Result.DeviceToken` too.
+
+`RevokeAllSessions`, a `CompleteReset` that sets the password, a confirmed
+`EmailChange.Confirm` and a `ChangePassword` under `RevokeAll` also forget
+every device of the person, in every audience, in the same transaction: the
+new-device code goes to the email address. Each logs `device_forgotten` once
+per audience, with its own source (`revoke_all`, `complete_reset`,
+`email_change` or `change_password`; `device` for `Forget` and `ForgetAll`).
+A refused reset or email change forgets nothing.
 
 ### Move users from another system
 
@@ -938,6 +995,9 @@ rules, calls `core.Attach("<name>")` once and keeps the returned
   as a passkey sign-in does.
 - `Fresh`, `LockSession`, `RevokeAll`, `RevokeOthers` and `Reopen` act on
   sessions; `Record` writes to the sign-in log in your transaction.
+- `ForgetDevices` deletes every remembered device of a principal and logs
+  `device_forgotten` under your source; call it after you end the
+  principal's sessions.
 - Run every statement on `core.Q(q)`, so the module's SQL reaches the
   install's schema.
 
@@ -1085,6 +1145,15 @@ own rules. A zero field takes its default. A negative `Session.AbsoluteTTL`,
 | `TTL` | 24 h | change and link lifetime |
 | `RevokeAll` | false | true: `Confirm` ends every session, the starter's too |
 
+`device.Rules` (`device.New`): `Audiences` maps an audience to its
+`device.AudienceRules`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `On` | false | ask an untrusted device for an emailed code at sign-in; needs `secondfactor` with a `Key` |
+| `TTL` | 30 days | how long a device stays trusted after `Trust` |
+| `PasskeyCounts` | false | a passkey sign-in counts as a trusted device |
+
 `authkit.New` refuses:
 
 - Bearer mode without `Issuer`, with a `Secret` under 32 bytes, or with a
@@ -1100,8 +1169,9 @@ own rules. A zero field takes its default. A negative `Session.AbsoluteTTL`,
 `HashWait` or `HashConcurrency`. `passkey.New` refuses invalid `RPID`,
 `Origins`, `CeremonyTTL` and `Max`. `secondfactor.New` refuses a `Key` that
 is neither empty nor 32 bytes, an `Issuer` with a colon, and limits out of
-range. Each module's `New` returns `authkit.ErrAttached` when that module is
-already attached to the `Service`.
+range. `device.New` refuses a negative `TTL` and an audience with `On` but no
+`secondfactor` module. Each module's `New` returns `authkit.ErrAttached` when
+that module is already attached to the `Service`.
 
 `oidc.New` refuses no provider, a `Name` not matching
 `^[a-z][a-z0-9_-]{0,31}$` or used twice, an empty `ClientID` or `Issuers`, an
@@ -1161,6 +1231,7 @@ are the ones echov5's documentation suggests; elsewhere they are your choice.
 | `invite.ErrNoOIDC` (an error) | `invite` `AcceptOIDC` | `Rules.OIDC` is nil |
 | `emailchange.ErrSameAddress` | `emailchange` `Start`, `StartFor` | the new address is the current one |
 | `emailchange.ErrStale`, `emailchange.ErrAddressHeld`, `ErrTokenUnknown`, `ErrTokenGone` | `emailchange` `Confirm` | the login changed since the start; another principal took the address; link unknown; link spent or expired |
+| `device.ErrDeviceUnknown` | `device` `Forget` | not one of the caller's devices in this audience |
 | your `Refuse(result, err)` error | any method that calls `Admit` | your app refused the session |
 | `db.ErrTxRequired` (an `error`, not a refusal) | methods that write or lock | called outside a transaction |
 | `ErrSchemaBehind` (an `error`) | `CheckSchema` | run the migrations |
@@ -1271,6 +1342,14 @@ Each release may add migrations. After every upgrade, rerun `authkit-gen`
 with the same flags and lock file, and apply the new migrations before
 deploying; otherwise `CheckSchema` refuses to start with `ErrSchemaBehind`.
 See `CHANGELOG.md` for the full list of changes.
+
+**v0.10.0.** Unreleased. Migration 0008 (`auth_devices`, and `reason` and
+`first_factor` on `auth_second_step_challenges`) is required: `CheckSchema`
+refuses a database below version 8, even for an app that does not use
+`device`. No existing signature, default or error text changes. Rerun
+`authkit-gen` with the same flags and lock and apply the migration; with RLS,
+give `auth_devices` policies as `authkittest/policies.sql` shows. New and
+opt-in: [remembered devices](#remember-devices).
 
 **v0.9.0.** No migration and no Go change. Run
 `go get github.com/sylly-mika/authkit@v0.9.0`. New and opt-in: the React package

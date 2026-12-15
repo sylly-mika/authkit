@@ -71,6 +71,7 @@ func (s *Module) RequestReset(ctx context.Context, q db.Querier, aud authkit.Aud
 // transports instead of a session; the factors and recovery codes stay.
 // It also deletes every passkey of the principal, reports the count in
 // Result.PasskeysRemoved and logs passkeys_reset when there were any.
+// It also forgets every remembered device of the principal (authkit.Core.ForgetDevices).
 func (s *Module) CompleteReset(ctx context.Context, q db.Querier, aud authkit.Audience, raw, pw string, m authkit.Meta) (authkit.Result, error) {
 	q = s.core.Q(q)
 	if err := db.RequireTx(q); err != nil {
@@ -120,6 +121,9 @@ func (s *Module) CompleteReset(ctx context.Context, q db.Querier, aud authkit.Au
 			return err
 		}
 		if err := s.core.RevokeAll(ctx, q, p.ID, authkit.ReasonPasswordReset, now); err != nil {
+			return err
+		}
+		if err := s.core.ForgetDevices(ctx, q, p.ID, authkit.SourceCompleteReset, m, now); err != nil {
 			return err
 		}
 		n, err := s.core.ResetCredentials(ctx, q, p, aud)

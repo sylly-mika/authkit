@@ -27,13 +27,16 @@ func TestAllIsContiguousAndComplete(t *testing.T) {
 	}
 }
 
-func TestVersionIsSeven(t *testing.T) {
+func TestVersionIsEight(t *testing.T) {
 	all := migrations.All()
-	if migrations.Version != 7 || len(all) != 7 {
-		t.Fatalf("Version = %d with %d migrations, want 7 and 7", migrations.Version, len(all))
+	if migrations.Version != 8 || len(all) != 8 {
+		t.Fatalf("Version = %d with %d migrations, want 8 and 8", migrations.Version, len(all))
 	}
 	if all[5].Name != "register" || all[6].Name != "account" {
 		t.Errorf("migrations 6 and 7 are %q and %q, want register and account", all[5].Name, all[6].Name)
+	}
+	if all[7].Name != "devices" {
+		t.Errorf("migration 8 is %q, want devices", all[7].Name)
 	}
 }
 
@@ -153,7 +156,7 @@ func TestRenderInWithoutASchemaKeepsTheBytes(t *testing.T) {
 
 func TestRenderInQualifiesEveryTableName(t *testing.T) {
 	const schema = "kit_ns"
-	counts := []struct{ id, up, down int }{{1, 14, 6}, {2, 2, 2}, {3, 11, 7}, {4, 9, 7}, {5, 11, 9}, {6, 3, 3}, {7, 18, 14}}
+	counts := []struct{ id, up, down int }{{1, 14, 6}, {2, 2, 2}, {3, 11, 7}, {4, 9, 7}, {5, 11, 9}, {6, 3, 3}, {7, 18, 14}, {8, 5, 3}}
 	all := migrations.All()
 	for _, c := range counts {
 		m := all[c.id-1]
