@@ -313,6 +313,43 @@ func TestPassingTheSecondFactorConfirmsTheDevice(t *testing.T) {
 	}
 }
 
+func TestPassingTheSecondFactorConfirmsOnlyALiveDeviceOfThePerson(t *testing.T) {
+	const raw = "seeded-device"
+	for _, tc := range []struct {
+		name string
+		seed func(w *world, ada uuid.UUID)
+	}{
+		{"another person's device", func(w *world, _ uuid.UUID) {
+			w.seedDevice(w.User("bob@example.invalid", pw), "client", raw, w.Clock.Now().Add(time.Hour))
+		}},
+		{"a device in another audience", func(w *world, ada uuid.UUID) {
+			w.seedDevice(ada, "staff", raw, w.Clock.Now().Add(time.Hour))
+		}},
+		{"an expired device", func(w *world, ada uuid.UUID) {
+			w.seedDevice(ada, "client", raw, w.Clock.Now().Add(-time.Minute))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(t, factors, deviceOn("client", device.AudienceRules{On: true}))
+			id, secret, _ := w.enrolTOTP(devAda)
+			tc.seed(w, id)
+			before, _ := w.deviceTimes(raw)
+			step := w.loginFrom("client", devAda, raw)
+			if step.SecondStep == nil || step.SecondStep.Reason != authkit.ReasonSecondFactor {
+				t.Fatalf("login: refusal %v, second step %v; want a second_factor step", step.Refusal, step.SecondStep != nil)
+			}
+			w.Clock.Advance(30 * time.Second)
+			got := w.verifyFrom("client", step.SecondStep.Token, authkit.FactorTOTP, w.code(secret), raw, false)
+			if got.Session == nil || got.DeviceTrusted {
+				t.Errorf("verify: refusal %v, session %v, trusted %v; want a session and no trusted device", got.Refusal, got.Session != nil, got.DeviceTrusted)
+			}
+			if seen, _ := w.deviceTimes(raw); !seen.Equal(before) {
+				t.Errorf("the seeded device was seen at %v, want %v", seen, before)
+			}
+		})
+	}
+}
+
 func TestPasskeyCounts(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

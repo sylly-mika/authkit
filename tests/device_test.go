@@ -279,6 +279,10 @@ func TestDeviceForgetAll(t *testing.T) {
 		t.Fatalf("client sign-in refused: %v", client.Refusal)
 	}
 	c1 := w.trust(w.Claims(client), authkit.Meta{}).DeviceToken
+	bob := w.User("bob@example.invalid", "bob's password")
+	if b1 := w.trust(w.Claims(w.SignIn("bob@example.invalid", "bob's password")), authkit.Meta{}).DeviceToken; b1 == "" {
+		t.Fatal("Bob's Trust returned no token")
+	}
 	forgetAll := func() authkit.Result {
 		t.Helper()
 		return w.InAuth(func(q db.Querier) (authkit.Result, error) { return w.Svc.Device.ForgetAll(w.Ctx, q, c, authkit.Meta{}) })
@@ -291,6 +295,9 @@ func TestDeviceForgetAll(t *testing.T) {
 	}
 	if n := w.Count(`SELECT count(*) FROM auth_devices WHERE principal_id = $1 AND token_hash = $2`, ada, authkit.HashToken(c1)); n != 1 {
 		t.Errorf("the client device C1 <redacted> is gone")
+	}
+	if n := w.Count(`SELECT count(*) FROM auth_devices WHERE principal_id = $1 AND audience = 'staff'`, bob); n != 1 {
+		t.Errorf("Bob has %d staff devices, want 1", n)
 	}
 	if n := w.Count(`SELECT count(*) FROM auth_events WHERE principal_id = $1 AND result = 'device_forgotten' AND audience = 'staff'`, ada); n != 1 {
 		t.Errorf("%d staff device_forgotten events, want 1", n)
@@ -413,9 +420,20 @@ func TestDeviceForgottenOnEveryForgetAllFlow(t *testing.T) {
 				t.Fatalf("Confirm with link <redacted> = %v, want no refusal", ch.Refusal)
 			}
 		}},
+		{"change_password", func(t *testing.T, w *world, _ uuid.UUID, c *authkit.Claims) {
+			res := w.InAuth(func(q db.Querier) (authkit.Result, error) {
+				return w.Svc.Password.ChangePassword(w.Ctx, q, c, "the old password", "the new password", meta)
+			})
+			if res.Refusal != nil || res.Session == nil {
+				t.Fatalf("ChangePassword = %v, session %v; want a new session", res.Refusal, res.Session != nil)
+			}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			w := newWorld(t, func(r *kittest.Rules) { r.Device = &device.Rules{} })
+			w := newWorld(t, func(r *kittest.Rules) {
+				r.Device = &device.Rules{}
+				r.Password.RevokeOnPasswordChange = authkit.RevokeAll
+			})
 			w.withEmailChange()
 			ada := w.User("ada@example.invalid", "the old password")
 			bob := w.User("bob@example.invalid", "the old password")
@@ -526,5 +544,55 @@ func TestRefusedResetOrEmailChangeKeepsDevices(t *testing.T) {
 				t.Errorf("Ada's device_forgotten events = %+v, want none", got)
 			}
 		})
+	}
+}
+
+func TestDeviceForgetAndTrustKeepTheCallersDeviceInAnotherAudience(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		run     func(w *world, c *authkit.Claims, id uuid.UUID, raw string) authkit.Result
+		refusal error
+	}{
+		{"Forget", func(w *world, c *authkit.Claims, id uuid.UUID, _ string) authkit.Result {
+			return w.InAuth(func(q db.Querier) (authkit.Result, error) {
+				return w.Svc.Device.Forget(w.Ctx, q, c, id, authkit.Meta{})
+			})
+		}, device.ErrDeviceUnknown},
+		{"Trust replacing it", func(w *world, c *authkit.Claims, _ uuid.UUID, raw string) authkit.Result {
+			return w.trust(c, authkit.Meta{DeviceToken: raw})
+		}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(t, func(r *kittest.Rules) { r.Device = &device.Rules{} })
+			ada := w.User("ada@example.invalid", "the right password")
+			c := w.Claims(w.SignIn("ada@example.invalid", "the right password"))
+			seeded := w.seedDevice(ada, "client", "client-device", w.Clock.Now().Add(time.Hour))
+			if res := tc.run(w, c, seeded, "client-device"); !errors.Is(res.Refusal, tc.refusal) {
+				t.Errorf("%s from the staff session = %v, want %v", tc.name, res.Refusal, tc.refusal)
+			}
+			if n := w.Count(`SELECT count(*) FROM auth_devices WHERE id = $1 AND audience = 'client'`, seeded); n != 1 {
+				t.Errorf("Ada's client device is gone")
+			}
+		})
+	}
+}
+
+func TestForgetDevicesLogsOnceForEachAudience(t *testing.T) {
+	w := newWorld(t, func(r *kittest.Rules) { r.Device = &device.Rules{} })
+	ada := w.User("ada@example.invalid", "the right password")
+	c := w.Claims(w.SignIn("ada@example.invalid", "the right password"))
+	for range 2 {
+		if res := w.trust(c, authkit.Meta{}); res.Refusal != nil || res.DeviceToken == "" {
+			t.Fatalf("Trust = %v, token set %v; want a token", res.Refusal, res.DeviceToken != "")
+		}
+	}
+	w.InAuth(func(q db.Querier) (authkit.Result, error) {
+		return w.Svc.RevokeAllSessions(w.Ctx, q, ada, authkit.ReasonUser, authkit.Meta{})
+	})
+	if n := w.Count(`SELECT count(*) FROM auth_devices WHERE principal_id = $1`, ada); n != 0 {
+		t.Errorf("Ada has %d device rows, want 0", n)
+	}
+	if n := w.Count(`SELECT count(*) FROM auth_events WHERE principal_id = $1 AND result = 'device_forgotten' AND audience = 'staff'`, ada); n != 1 {
+		t.Errorf("%d staff device_forgotten events for two staff devices, want 1", n)
 	}
 }

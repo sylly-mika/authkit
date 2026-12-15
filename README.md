@@ -480,7 +480,8 @@ revoked or expired), for a workspace switch.
 - `kit.Password.ChangePassword(ctx, q, claims, current, next, m)` replaces the caller's
   password. `RevokeOnPasswordChange` decides the caller's own session:
   `RevokeOthers` (default) keeps it, `RevokeAll` replaces it with a new one in
-  `Result.Tokens` or `Result.SessionToken`. Passkeys are kept.
+  `Result.Tokens` or `Result.SessionToken`, and forgets every remembered device
+  of the principal, the one the change was made on included. Passkeys are kept.
 - `kit.Password.SetPassword(ctx, q, p, aud, pw, m)` sets a password inside your own
   flow: a principal's first one (`password_set`) or a replacement (`password_reset`),
   such as an admin's reset. It revokes nothing; call `RevokeAllSessions` after it to
@@ -939,12 +940,13 @@ resets and OIDC sign-ins are not asked for the code. A password reset that
 signs in (session transport, or the second step it returns) trusts the device
 it happens on, with no code: set the cookie from its `Result.DeviceToken` too.
 
-`RevokeAllSessions`, a `CompleteReset` that sets the password and a confirmed
-`EmailChange.Confirm` also forget every device of the person, in every
-audience, in the same transaction: the new-device code goes to the email
-address. Each logs `device_forgotten` once per audience, with its own source
-(`revoke_all`, `complete_reset` or `email_change`; `device` for `Forget` and
-`ForgetAll`). A refused reset or email change forgets nothing.
+`RevokeAllSessions`, a `CompleteReset` that sets the password, a confirmed
+`EmailChange.Confirm` and a `ChangePassword` under `RevokeAll` also forget
+every device of the person, in every audience, in the same transaction: the
+new-device code goes to the email address. Each logs `device_forgotten` once
+per audience, with its own source (`revoke_all`, `complete_reset`,
+`email_change` or `change_password`; `device` for `Forget` and `ForgetAll`).
+A refused reset or email change forgets nothing.
 
 ### Move users from another system
 

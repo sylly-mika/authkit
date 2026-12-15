@@ -62,7 +62,8 @@ const (
 	// RevokeOthers (the default) revokes every other session and keeps the caller's.
 	RevokeOthers RevokeOnChange = iota
 	// RevokeAll revokes every session, the caller's included, asks Admit and
-	// opens the caller a new one (Result.Tokens or Result.SessionToken).
+	// opens the caller a new one (Result.Tokens or Result.SessionToken). It also
+	// forgets every remembered device of the principal, the caller's included.
 	RevokeAll
 )
 

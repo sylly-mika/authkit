@@ -1143,6 +1143,44 @@ func TestTheDownMigration0007RestoresVersion6(t *testing.T) {
 	}
 }
 
+func TestTheDownMigration0008RestoresVersion7(t *testing.T) {
+	d := authkittest.NewDB(t)
+	m8 := migrationByID(t, 8)
+	render := func(sql string) string {
+		out, err := migrations.Render(sql, "users")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	devicesGone := func() bool {
+		var g bool
+		if err := d.Row(t, `SELECT to_regclass('auth_devices') IS NULL`).Scan(&g); err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	d.Exec(t, render(m8.Down))
+	if !devicesGone() {
+		t.Error("auth_devices survives the 0008 down")
+	}
+	for _, col := range []string{"reason", "first_factor"} {
+		if n := count(t, d, `SELECT count(*) FROM information_schema.columns WHERE table_name = 'auth_second_step_challenges' AND column_name = $1`, col); n != 0 {
+			t.Errorf("auth_second_step_challenges.%s survives the 0008 down", col)
+		}
+	}
+	if n := count(t, d, `SELECT version FROM auth_schema`); n != 7 {
+		t.Errorf("schema version after the 0008 down = %d, want 7", n)
+	}
+	d.Exec(t, render(m8.Up))
+	if devicesGone() {
+		t.Error("auth_devices is absent after the 0008 up")
+	}
+	if n := count(t, d, `SELECT version FROM auth_schema`); n != 8 {
+		t.Errorf("schema version after the 0008 up = %d, want 8", n)
+	}
+}
+
 func TestCeremoniesTakeReverify(t *testing.T) {
 	d := authkittest.NewDB(t)
 	a := d.NewPrincipal(t, "a@example.invalid")
