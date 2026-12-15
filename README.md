@@ -1343,7 +1343,7 @@ with the same flags and lock file, and apply the new migrations before
 deploying; otherwise `CheckSchema` refuses to start with `ErrSchemaBehind`.
 See `CHANGELOG.md` for the full list of changes.
 
-**v0.10.0.** Unreleased. Migration 0008 (`auth_devices`, and `reason` and
+**v0.10.0.** Migration 0008 (`auth_devices`, and `reason` and
 `first_factor` on `auth_second_step_challenges`) is required: `CheckSchema`
 refuses a database below version 8, even for an app that does not use
 `device`. No existing signature, default or error text changes. Rerun
