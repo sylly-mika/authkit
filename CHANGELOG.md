@@ -2,7 +2,7 @@
 
 ## v0.10.0
 
-Unreleased. Remembered devices. No existing signature, default or error text changes. Migration `0008_devices` (the `auth_devices` table, and `reason` and `first_factor` on `auth_second_step_challenges`) is required: `CheckSchema` refuses a database below version 8, even for an app that does not use `device`.
+Remembered devices. No existing signature, default or error text changes. Migration `0008_devices` (the `auth_devices` table, and `reason` and `first_factor` on `auth_second_step_challenges`) is required: `CheckSchema` refuses a database below version 8, even for an app that does not use `device`.
 
 `device` (new): `device.New(core, factors, device.Rules)` returns a `*device.Module` attached as `"device"`; `factors` is the `*secondfactor.Module`, required when an audience is `On`. `device.Rules.Audiences` maps an audience to its `device.AudienceRules`: `On` and `TTL` (30 days, counted from `Trust`; use does not extend it). `Trust` needs a sign-in within `Config.Recent` and returns a device token once in `Result.DeviceToken`, with `Result.DeviceExpiresAt`; keep it in a long-lived HttpOnly cookie and pass it back as `Meta.DeviceToken`. Only its hash is stored, and `Trust` replaces the caller's device that `Meta.DeviceToken` names. `List` returns the caller's live `device.Device` rows in the session's audience, newest first, `Current` on the one whose token it was given. `Forget` and `ForgetAll` delete one or every such device (`device.ErrDeviceUnknown`: not the caller's); they end no session.
 

@@ -1,6 +1,6 @@
 {
   "name": "@sylly-mika/authkit",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "A sign-in window over the page when a session has ended",
   "license": "MIT",
   "type": "module",
