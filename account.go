@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -95,7 +96,8 @@ var revokeReasons = []string{ReasonLogout, ReasonUser, ReasonPasswordChanged, Re
 
 // RevokeAllSessions ends every open session of the principal for reason,
 // one of the revoke reasons (ReasonAdmin for an admin's action), and logs
-// revoked for each. Any other reason is an error. Needs a transaction.
+// revoked for each, then forgets every remembered device of the principal
+// (Core.ForgetDevices). Any other reason is an error. Needs a transaction.
 func (s *Service) RevokeAllSessions(ctx context.Context, q db.Querier, principal uuid.UUID, reason string, m Meta) (Result, error) {
 	q = s.names.Q(q)
 	if err := db.RequireTx(q); err != nil {
@@ -116,5 +118,40 @@ func (s *Service) RevokeAllSessions(ctx context.Context, q db.Querier, principal
 			return Result{}, err
 		}
 	}
+	if err := s.forgetDevices(ctx, q, principal, SourceRevokeAll, m, now); err != nil {
+		return Result{}, err
+	}
 	return Result{}, nil
+}
+
+func (s *Service) forgetDevices(ctx context.Context, q db.Querier, principal uuid.UUID, src string, m Meta, now time.Time) error {
+	rows, err := q.Query(ctx, "DELETE FROM auth_devices WHERE principal_id = $1 RETURNING audience", principal)
+	if err != nil {
+		return err
+	}
+	var audiences []string
+	for rows.Next() {
+		var aud string
+		if err := rows.Scan(&aud); err != nil {
+			rows.Close()
+			return err
+		}
+		audiences = append(audiences, aud)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	slices.Sort(audiences)
+	audiences = slices.Compact(audiences)
+	for _, aud := range audiences {
+		if err := s.record(ctx, q, now, src, events.Event{PrincipalID: &principal, Audience: aud, Result: ResultDeviceForgotten,
+			IP: m.IP, UserAgent: m.UserAgent}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

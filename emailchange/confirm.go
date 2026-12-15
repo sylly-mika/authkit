@@ -12,6 +12,7 @@ import (
 )
 
 // Confirm spends the link and changes the principal's login to the new address.
+// It also forgets every remembered device of the principal (authkit.Core.ForgetDevices).
 // A refusal (authkit.ErrTokenUnknown, authkit.ErrTokenGone, ErrStale, ErrAddressHeld) is Changed.Refusal
 // with a nil error: commit it. An error from Rules.Change is returned: roll back.
 func (m *Module) Confirm(ctx context.Context, q db.Querier, raw string, meta authkit.Meta) (Changed, error) {
@@ -84,6 +85,9 @@ func (m *Module) Confirm(ctx context.Context, q db.Querier, raw string, meta aut
 		err = m.core.RevokeOthers(ctx, q, p.ID, *starter, authkit.ReasonEmailChanged, now)
 	}
 	if err != nil {
+		return Changed{}, err
+	}
+	if err := m.core.ForgetDevices(ctx, q, p.ID, authkit.SourceEmailChange, meta, now); err != nil {
 		return Changed{}, err
 	}
 	if _, err := q.Exec(ctx, `DELETE FROM auth_email_changes WHERE principal_id = $1`, p.ID); err != nil {

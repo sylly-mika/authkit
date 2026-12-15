@@ -2,6 +2,7 @@ package tests
 
 import (
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -9,7 +10,9 @@ import (
 
 	"github.com/sylly-mika/authkit"
 	"github.com/sylly-mika/authkit/db"
+	"github.com/sylly-mika/authkit/db/sqldb"
 	"github.com/sylly-mika/authkit/device"
+	"github.com/sylly-mika/authkit/emailchange"
 	"github.com/sylly-mika/authkit/internal/kittest"
 )
 
@@ -318,5 +321,210 @@ func TestDevicePruneDropsExpiredDevices(t *testing.T) {
 	}
 	if n := w.Count(`SELECT count(*) FROM auth_devices WHERE token_hash = $1`, authkit.HashToken(young)); n != 1 {
 		t.Errorf("the live device New <redacted> is gone")
+	}
+}
+
+type forgottenEvent struct {
+	source, audience string
+	noSession        bool
+	ip, userAgent    string
+}
+
+func (w *world) forgottenEvents(id uuid.UUID) []forgottenEvent {
+	w.T.Helper()
+	rows, err := w.D.Owner.Query(w.D.SQL(`SELECT source, audience, session_id IS NULL, ip, user_agent FROM auth_events WHERE principal_id = $1 AND result = 'device_forgotten' ORDER BY audience`), id)
+	if err != nil {
+		w.T.Fatal(err)
+	}
+	defer rows.Close()
+	var out []forgottenEvent
+	for rows.Next() {
+		var e forgottenEvent
+		if err := rows.Scan(&e.source, &e.audience, &e.noSession, &e.ip, &e.userAgent); err != nil {
+			w.T.Fatal(err)
+		}
+		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		w.T.Fatal(err)
+	}
+	return out
+}
+
+func (w *world) emailChangeLink(c *authkit.Claims, to string) string {
+	w.T.Helper()
+	var raw string
+	if err := w.D.InAuthTx(w.Ctx, func(q db.Querier) error {
+		st, err := w.Svc.EmailChange.Start(w.Ctx, q, c, to)
+		if err != nil {
+			return err
+		}
+		if st.TokenID == nil {
+			return errors.New("start opened no link")
+		}
+		mail, err := w.Svc.EmailChange.Mint(w.Ctx, q, *st.TokenID)
+		raw = mail.Raw
+		return err
+	}); err != nil {
+		w.T.Fatalf("email change link: %v", err)
+	}
+	return raw
+}
+
+func (w *world) confirmEmailChange(raw string, m authkit.Meta) emailchange.Changed {
+	w.T.Helper()
+	var ch emailchange.Changed
+	w.InAuth(func(q db.Querier) (authkit.Result, error) {
+		var err error
+		ch, err = w.Svc.EmailChange.Confirm(w.Ctx, q, raw, m)
+		return authkit.Result{}, err
+	})
+	return ch
+}
+
+func (w *world) resetWith(raw string, m authkit.Meta) authkit.Result {
+	w.T.Helper()
+	return w.InAuth(func(q db.Querier) (authkit.Result, error) {
+		return w.Svc.Password.CompleteReset(w.Ctx, q, "staff", raw, "the new password", m)
+	})
+}
+
+func TestDeviceForgottenOnEveryForgetAllFlow(t *testing.T) {
+	meta := authkit.Meta{IP: "192.0.2.7", UserAgent: "ua-hook"}
+	for _, tc := range []struct {
+		name string
+		run  func(t *testing.T, w *world, ada uuid.UUID, c *authkit.Claims)
+	}{
+		{"revoke_all", func(t *testing.T, w *world, ada uuid.UUID, _ *authkit.Claims) {
+			for range 2 {
+				w.InAuth(func(q db.Querier) (authkit.Result, error) {
+					return w.Svc.RevokeAllSessions(w.Ctx, q, ada, authkit.ReasonUser, meta)
+				})
+			}
+		}},
+		{"complete_reset", func(t *testing.T, w *world, _ uuid.UUID, _ *authkit.Claims) {
+			raw := w.mintLink(*w.requestReset("ada@example.invalid").TokenID)
+			if res := w.resetWith(raw, meta); res.Refusal != nil {
+				t.Fatalf("CompleteReset with link <redacted> = %v, want no refusal", res.Refusal)
+			}
+		}},
+		{"email_change", func(t *testing.T, w *world, _ uuid.UUID, c *authkit.Claims) {
+			if ch := w.confirmEmailChange(w.emailChangeLink(c, "ada.new@example.invalid"), meta); ch.Refusal != nil {
+				t.Fatalf("Confirm with link <redacted> = %v, want no refusal", ch.Refusal)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(t, func(r *kittest.Rules) { r.Device = &device.Rules{} })
+			w.withEmailChange()
+			ada := w.User("ada@example.invalid", "the old password")
+			bob := w.User("bob@example.invalid", "the old password")
+			c := w.Claims(w.SignIn("ada@example.invalid", "the old password"))
+			client := w.Login("client", "ada@example.invalid", "the old password")
+			if client.Refusal != nil {
+				t.Fatalf("client sign-in refused: %v", client.Refusal)
+			}
+			for name, cl := range map[string]*authkit.Claims{
+				"Ada staff":  c,
+				"Ada client": w.Claims(client),
+				"Bob staff":  w.Claims(w.SignIn("bob@example.invalid", "the old password")),
+			} {
+				if res := w.trust(cl, authkit.Meta{}); res.Refusal != nil || res.DeviceToken == "" {
+					t.Fatalf("Trust(%s) = %v, token set %v; want a token", name, res.Refusal, res.DeviceToken != "")
+				}
+			}
+			tc.run(t, w, ada, c)
+			if n := w.Count(`SELECT count(*) FROM auth_devices WHERE principal_id = $1`, ada); n != 0 {
+				t.Errorf("Ada has %d device rows, want 0", n)
+			}
+			if n := w.Count(`SELECT count(*) FROM auth_devices WHERE principal_id = $1`, bob); n != 1 {
+				t.Errorf("Bob has %d device rows, want 1", n)
+			}
+			want := []forgottenEvent{{tc.name, "client", true, "192.0.2.7", "ua-hook"}, {tc.name, "staff", true, "192.0.2.7", "ua-hook"}}
+			if got := w.forgottenEvents(ada); !slices.Equal(got, want) {
+				t.Errorf("Ada's device_forgotten events = %+v, want %+v", got, want)
+			}
+			if got := w.forgottenEvents(bob); len(got) != 0 {
+				t.Errorf("Bob's device_forgotten events = %+v, want none", got)
+			}
+		})
+	}
+}
+
+func TestRevokeAllForgetsADeviceTrustedWhileItWaited(t *testing.T) {
+	w := newWorld(t, func(r *kittest.Rules) { r.Device = &device.Rules{} })
+	ada := w.User("ada@example.invalid", "the old password")
+	c := w.Claims(w.SignIn("ada@example.invalid", "the old password"))
+	holder, err := w.D.App.BeginTx(w.Ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Rollback()
+	res, err := w.Svc.Device.Trust(w.Ctx, sqldb.Tx(holder), c, authkit.Meta{})
+	if err != nil || res.Refusal != nil || res.DeviceToken == "" {
+		t.Fatalf("Trust = refusal %v, err %v, token set %v; want a token", res.Refusal, err, res.DeviceToken != "")
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- w.D.InAuthTx(w.Ctx, func(q db.Querier) error {
+			_, err := w.Svc.RevokeAllSessions(w.Ctx, q, ada, authkit.ReasonUser, authkit.Meta{})
+			return err
+		})
+	}()
+	w.D.WaitForLockWaiters(t, 1)
+	if err := holder.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("RevokeAllSessions: %v", err)
+	}
+	if n := w.Count(`SELECT count(*) FROM auth_devices WHERE principal_id = $1`, ada); n != 0 {
+		t.Errorf("Ada has %d device rows after the waiting RevokeAllSessions, want 0", n)
+	}
+	want := []forgottenEvent{{"revoke_all", "staff", true, "", ""}}
+	if got := w.forgottenEvents(ada); !slices.Equal(got, want) {
+		t.Errorf("Ada's device_forgotten events = %+v, want %+v", got, want)
+	}
+}
+
+func TestRefusedResetOrEmailChangeKeepsDevices(t *testing.T) {
+	meta := authkit.Meta{IP: "192.0.2.7", UserAgent: "ua-hook"}
+	for _, tc := range []struct {
+		name  string
+		world func(t *testing.T) *world
+		run   func(t *testing.T, w *world, ada uuid.UUID)
+	}{
+		{"reset refused by Admit", func(t *testing.T) *world { return sessionWorld(t) }, func(t *testing.T, w *world, ada uuid.UUID) {
+			raw := w.mintLink(*w.requestReset("ada@example.invalid").TokenID)
+			errDeactivated := errors.New("app: deactivated")
+			w.P.Refuse(ada, errDeactivated)
+			if res := w.resetWith(raw, meta); res.Refusal != errDeactivated {
+				t.Fatalf("CompleteReset with link <redacted> = %v, want the app's refusal", res.Refusal)
+			}
+		}},
+		{"email change to a held address", func(t *testing.T) *world {
+			w := newWorld(t)
+			w.withEmailChange()
+			return w
+		}, func(t *testing.T, w *world, _ uuid.UUID) {
+			raw := w.emailChangeLink(w.Claims(w.SignIn("ada@example.invalid", "the old password")), "ada.new@example.invalid")
+			w.User("ada.new@example.invalid", "")
+			if ch := w.confirmEmailChange(raw, meta); ch.Refusal != emailchange.ErrAddressHeld {
+				t.Fatalf("Confirm with link <redacted> = %v, want emailchange.ErrAddressHeld", ch.Refusal)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := tc.world(t)
+			ada := w.User("ada@example.invalid", "the old password")
+			seeded := w.seedDevice(ada, "staff", "seeded-device", w.Clock.Now().Add(time.Hour))
+			tc.run(t, w, ada)
+			if n, kept := w.Count(`SELECT count(*) FROM auth_devices WHERE principal_id = $1`, ada), w.Count(`SELECT count(*) FROM auth_devices WHERE id = $1`, seeded); n != 1 || kept != 1 {
+				t.Errorf("Ada has %d device rows, the seeded one %d times; want exactly the seeded row", n, kept)
+			}
+			if got := w.forgottenEvents(ada); len(got) != 0 {
+				t.Errorf("Ada's device_forgotten events = %+v, want none", got)
+			}
+		})
 	}
 }
