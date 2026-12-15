@@ -28,6 +28,8 @@ type AudienceRules struct {
 	On bool
 	// TTL is how long a device stays trusted after Trust; use does not extend it. Zero is 30 days.
 	TTL time.Duration
+	// PasskeyCounts lets a passkey sign-in through on a device the audience does not trust: any passkey of the person counts.
+	PasskeyCounts bool
 }
 
 // Module trusts, lists and forgets a person's devices.
@@ -48,7 +50,7 @@ type Device struct {
 // ErrDeviceUnknown is Forget's refusal for a device that is not one of the caller's in the session's audience.
 var ErrDeviceUnknown = errors.New("device: unknown device")
 
-// New checks r and attaches the module as "device"; factors is required when an audience is On.
+// New checks r and attaches the module as "device"; factors is required when an audience is On. New gives svc its device gate: Login, passkey sign-in and VerifySecondStep then ask it.
 func New(svc *authkit.Service, factors *secondfactor.Module, r Rules) (*Module, error) {
 	for aud, ar := range r.Audiences {
 		if ar.TTL < 0 {
@@ -62,7 +64,37 @@ func New(svc *authkit.Service, factors *secondfactor.Module, r Rules) (*Module, 
 	if err != nil {
 		return nil, err
 	}
-	return &Module{core: core, r: r}, nil
+	m := &Module{core: core, r: r}
+	if err := m.core.SetDeviceGate(gate{m: m}); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+type gate struct{ m *Module }
+
+func (g gate) Asks(aud authkit.Audience, f authkit.FactorKind) bool {
+	r := g.m.r.Audiences[aud]
+	return r.On && !(f == authkit.FactorPasskey && r.PasskeyCounts)
+}
+
+func (g gate) Trusted(ctx context.Context, q db.Querier, principal uuid.UUID, aud authkit.Audience, raw string, now time.Time) (bool, error) {
+	q = g.m.core.Q(q)
+	var ok bool
+	err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM auth_devices WHERE token_hash = $1 AND principal_id = $2 AND audience = $3 AND expires_at > $4)`,
+		authkit.HashToken(raw), principal, string(aud), now).Scan(&ok)
+	return ok, err
+}
+
+func (g gate) Seen(ctx context.Context, q db.Querier, principal uuid.UUID, aud authkit.Audience, raw string, now time.Time) (bool, error) {
+	q = g.m.core.Q(q)
+	n, err := q.Exec(ctx, `UPDATE auth_devices SET last_seen_at = $4 WHERE token_hash = $1 AND principal_id = $2 AND audience = $3 AND expires_at > $4`,
+		authkit.HashToken(raw), principal, string(aud), now)
+	return n == 1, err
+}
+
+func (g gate) Trust(ctx context.Context, q db.Querier, principal uuid.UUID, aud authkit.Audience, meta authkit.Meta, now time.Time) (string, time.Time, error) {
+	return g.m.store(ctx, g.m.core.Q(q), principal, aud, meta.Clean(), now)
 }
 
 // Trust mints a device token for the caller's session, replacing the caller's device that meta.DeviceToken names; it needs a sign-in within Config.Recent.
